@@ -333,7 +333,10 @@ PnsSession::~PnsSession()
 void PnsSession::resetBoard()
 {
     m_interactiveRouting = false;
+    m_zonesStale = false;
     m_checkpoints.clear();
+    m_namedCheckpoints.clear();
+    m_handles.clear();
     m_router.reset();
     m_iface.reset();
     m_settings.reset();
@@ -556,6 +559,22 @@ json PnsSession::handleCommand( const json& req )
             res = cmdRollback( req );
         else if( cmd == "release_checkpoint" )
             res = cmdReleaseCheckpoint( req );
+        else if( cmd == "list_checkpoints" )
+            res = cmdListCheckpoints( req );
+        else if( cmd == "triage" )
+            res = cmdTriage( req );
+        else if( cmd == "inspect" )
+            res = cmdInspect( req );
+        else if( cmd == "auto_route" || cmd == "swap_route" )
+            res = cmdAutoRoute( req );
+        else if( cmd == "edit_local" )
+            res = cmdEditLocal( req );
+        else if( cmd == "polish" )
+            res = cmdPolish( req );
+        else if( cmd == "find_via_spots" )
+            res = cmdFindViaSpots( req );
+        else if( cmd == "render_view" )
+            res = cmdRenderView( req );
         else if( cmd == "route_track" )
             res = cmdRouteTrack( req );
         else if( cmd == "drag_track" )
@@ -674,6 +693,9 @@ json PnsSession::cmdLoad( const json& req )
     m_board->BuildListOfNets();
     m_board->SynchronizeNetsAndNetClasses( false );
     initRouter();
+    m_handles.clear();
+    m_handles.syncTracksAndVias( *m_board );
+    m_handles.refreshOpens( *m_board );
 
     return json{
         { "ok", true },
@@ -1153,7 +1175,7 @@ json PnsSession::cmdSetDesignRules( const json& req )
     };
 }
 
-json PnsSession::cmdCheckpoint( const json& )
+json PnsSession::cmdCheckpoint( const json& req )
 {
     ensureLoaded();
 
@@ -1164,24 +1186,55 @@ json PnsSession::cmdCheckpoint( const json& )
         ckpt.tracks.emplace_back( static_cast<BOARD_ITEM*>( item->Clone() ) );
 
     int64_t id = m_nextCheckpointId++;
+    ckpt.id = id;
+    ckpt.unroutedCount = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+
+    std::string name = req.value( "name", std::string() );
+    if( !name.empty() )
+    {
+        auto prev = m_namedCheckpoints.find( name );
+        if( prev != m_namedCheckpoints.end() )
+            m_checkpoints.erase( prev->second );
+        ckpt.name = name;
+        m_namedCheckpoints[name] = id;
+    }
+
     m_checkpoints.emplace( id, std::move( ckpt ) );
 
-    return json{
+    json res{
         { "ok", true },
         { "checkpoint_id", id },
-        { "track_count", static_cast<int>( m_board->Tracks().size() ) }
+        { "track_count", static_cast<int>( m_board->Tracks().size() ) },
+        { "unrouted_count", static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) ) }
     };
+    if( !name.empty() )
+        res["name"] = name;
+    return res;
 }
 
 json PnsSession::cmdRollback( const json& req )
 {
     ensureLoaded();
 
-    if( !req.contains( "checkpoint_id" ) || !req["checkpoint_id"].is_number_integer() )
-        throw std::runtime_error( "'rollback' requires integer 'checkpoint_id'" );
+    int64_t id = -1;
+    if( req.contains( "checkpoint_id" ) && req["checkpoint_id"].is_number_integer() )
+    {
+        id = req["checkpoint_id"].get<int64_t>();
+    }
+    else if( req.contains( "name" ) && req["name"].is_string() )
+    {
+        std::string name = req["name"].get<std::string>();
+        auto        nit = m_namedCheckpoints.find( name );
+        if( nit == m_namedCheckpoints.end() )
+            throw std::runtime_error( "Unknown checkpoint name: '" + name + "'" );
+        id = nit->second;
+    }
+    else
+    {
+        throw std::runtime_error( "'rollback' requires integer 'checkpoint_id' or string 'name'" );
+    }
 
-    int64_t id = req["checkpoint_id"].get<int64_t>();
-    auto    it = m_checkpoints.find( id );
+    auto it = m_checkpoints.find( id );
 
     if( it == m_checkpoints.end() )
         throw std::runtime_error( "Unknown checkpoint_id: " + std::to_string( id ) );
@@ -1204,29 +1257,61 @@ json PnsSession::cmdRollback( const json& req )
     for( const std::unique_ptr<BOARD_ITEM>& saved : it->second.tracks )
         m_board->Add( static_cast<BOARD_ITEM*>( saved->Clone() ), ADD_MODE::APPEND );
 
+    m_board->SynchronizeNetsAndNetClasses( false );
     m_board->BuildConnectivity();
     resyncWorld();
+    m_handles.syncTracksAndVias( *m_board );
+    m_handles.refreshOpens( *m_board );
 
+    std::string ckptName = it->second.name;
     if( req.value( "release", false ) )
+    {
+        if( !ckptName.empty() )
+            m_namedCheckpoints.erase( ckptName );
         m_checkpoints.erase( it );
+    }
 
-    return json{
+    json res{
         { "ok", true },
         { "checkpoint_id", id },
         { "track_count", static_cast<int>( m_board->Tracks().size() ) },
         { "unrouted_count", static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) ) }
     };
+    if( !ckptName.empty() )
+        res["name"] = ckptName;
+    return res;
 }
 
 json PnsSession::cmdReleaseCheckpoint( const json& req )
 {
     ensureLoaded();
 
-    if( !req.contains( "checkpoint_id" ) || !req["checkpoint_id"].is_number_integer() )
-        throw std::runtime_error( "'release_checkpoint' requires integer 'checkpoint_id'" );
+    int64_t id = -1;
+    if( req.contains( "checkpoint_id" ) && req["checkpoint_id"].is_number_integer() )
+    {
+        id = req["checkpoint_id"].get<int64_t>();
+    }
+    else if( req.contains( "name" ) && req["name"].is_string() )
+    {
+        std::string name = req["name"].get<std::string>();
+        auto        nit = m_namedCheckpoints.find( name );
+        if( nit != m_namedCheckpoints.end() )
+            id = nit->second;
+    }
+    else
+    {
+        throw std::runtime_error( "'release_checkpoint' requires integer 'checkpoint_id' or string 'name'" );
+    }
 
-    int64_t id = req["checkpoint_id"].get<int64_t>();
-    bool    erased = m_checkpoints.erase( id ) > 0;
+    bool erased = false;
+    auto it = m_checkpoints.find( id );
+    if( it != m_checkpoints.end() )
+    {
+        if( !it->second.name.empty() )
+            m_namedCheckpoints.erase( it->second.name );
+        m_checkpoints.erase( it );
+        erased = true;
+    }
     return json{ { "ok", true }, { "checkpoint_id", id }, { "released", erased } };
 }
 
@@ -1426,8 +1511,9 @@ json PnsSession::cmdRouteTrack( const json& req )
 
             vs.SetViaType( VIATYPE::THROUGH );
             vs.ClearLayerPairs();
-            vs.AddLayerPair( m_iface->GetPNSLayerFromBoardLayer( curLayer ),
-                             m_iface->GetPNSLayerFromBoardLayer( wp.layer ) );
+            int pnsFromL = m_iface->GetPNSLayerFromBoardLayer( curLayer );
+            int pnsToL = m_iface->GetPNSLayerFromBoardLayer( wp.layer );
+            vs.AddLayerPair( std::min( pnsFromL, pnsToL ), std::max( pnsFromL, pnsToL ) );
             m_router->UpdateSizes( vs );
 
             if( !m_router->IsPlacingVia() )
@@ -1435,9 +1521,14 @@ json PnsSession::cmdRouteTrack( const json& req )
 
             m_router->Move( reached, nullptr );
 
-            if( !m_router->FixRoute( reached, nullptr, false, false )
-                && m_router->Placer()
-                && ( m_router->Placer()->CurrentEnd() - reached ).EuclideanNorm() > tol )
+            bool viaDone = m_router->FixRoute( reached, nullptr, false, false );
+            if( viaDone )
+            {
+                done = true;
+                break;
+            }
+            if( !m_router->Placer() || !m_router->Placer()->CurrentNode( false )
+                || ( m_router->Placer()->CurrentEnd() - reached ).EuclideanNorm() > tol )
             {
                 ok = false;
                 message = "Could not place via at waypoint " + std::to_string( i );
@@ -1606,13 +1697,40 @@ json PnsSession::cmdTuneLength( const json& req )
 {
     ensureLoaded();
 
-    if( !req.contains( "start" ) || !req["start"].is_array() || req["start"].size() != 2 )
-        throw std::runtime_error( "'tune_length' requires 'start': [x_mm, y_mm]" );
-    if( !req.contains( "end" ) || !req["end"].is_array() || req["end"].size() != 2 )
-        throw std::runtime_error( "'tune_length' requires 'end': [x_mm, y_mm]" );
-
     std::string  modeStr = req.value( "mode", std::string( "single" ) );
     PCB_LAYER_ID layer = req.contains( "layer" ) ? parseLayer( *m_board, req["layer"] ) : F_Cu;
+
+    VECTOR2I startPos{ 0, 0 };
+    VECTOR2I endPos{ 0, 0 };
+
+    if( req.contains( "handle" ) && req["handle"].is_string() )
+    {
+        m_handles.syncTracksAndVias( *m_board );
+        PCB_TRACK* tr = m_handles.findTrackOrViaByHandle( *m_board, req["handle"].get<std::string>() );
+        if( !tr || tr->Type() == PCB_VIA_T )
+            throw std::runtime_error( "Track segment not found for handle: '" + req["handle"].get<std::string>() + "'" );
+        if( !req.contains( "layer" ) )
+            layer = tr->GetLayer();
+        startPos = tr->GetStart();
+        endPos = tr->GetEnd();
+        if( req.contains( "start" ) && req["start"].is_array() && req["start"].size() == 2 )
+            startPos = VECTOR2I( nmFromMm( req["start"][0].get<double>() ),
+                                 nmFromMm( req["start"][1].get<double>() ) );
+        if( req.contains( "end" ) && req["end"].is_array() && req["end"].size() == 2 )
+            endPos = VECTOR2I( nmFromMm( req["end"][0].get<double>() ),
+                               nmFromMm( req["end"][1].get<double>() ) );
+    }
+    else
+    {
+        if( !req.contains( "start" ) || !req["start"].is_array() || req["start"].size() != 2 )
+            throw std::runtime_error( "'tune_length' requires 'start': [x_mm, y_mm] or 'handle': \"S_i\"" );
+        if( !req.contains( "end" ) || !req["end"].is_array() || req["end"].size() != 2 )
+            throw std::runtime_error( "'tune_length' requires 'end': [x_mm, y_mm] or 'handle': \"S_i\"" );
+        startPos = VECTOR2I( nmFromMm( req["start"][0].get<double>() ),
+                             nmFromMm( req["start"][1].get<double>() ) );
+        endPos = VECTOR2I( nmFromMm( req["end"][0].get<double>() ),
+                           nmFromMm( req["end"][1].get<double>() ) );
+    }
 
     PNS::ROUTER_MODE routerMode = PNS::PNS_MODE_TUNE_SINGLE;
     if( modeStr == "single" )
@@ -1624,11 +1742,6 @@ json PnsSession::cmdTuneLength( const json& req )
     else
         throw std::runtime_error( "Unknown tune_length mode: " + modeStr
                                   + " (expected single | diff_pair | diff_pair_skew)" );
-
-    VECTOR2I startPos( nmFromMm( req["start"][0].get<double>() ),
-                       nmFromMm( req["start"][1].get<double>() ) );
-    VECTOR2I endPos( nmFromMm( req["end"][0].get<double>() ),
-                     nmFromMm( req["end"][1].get<double>() ) );
 
     if( m_router->RoutingInProgress() )
         m_router->StopRouting();
@@ -2115,10 +2228,13 @@ json PnsSession::cmdOptimizeTracks( const json& req )
                                                   : std::unordered_set<int>{};
 
     int effort = PNS::OPTIMIZER::MERGE_SEGMENTS | PNS::OPTIMIZER::MERGE_OBTUSE;
-    if( req.value( "smart_pads", true ) )
+    bool smartPads = req.value( "smart_pads", true );
+    if( smartPads )
         effort |= PNS::OPTIMIZER::SMART_PADS;
 
-    int totalReplaced = 0;
+    int           unroutedInitial = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+    TrackSnapshot initialSnap = takeTrackSnapshot();
+    int           totalReplaced = 0;
 
     for( int pass = 0; pass < passes; ++pass )
     {
@@ -2185,6 +2301,14 @@ json PnsSession::cmdOptimizeTracks( const json& req )
 
             const SHAPE_LINE_CHAIN& newChain = optLine.CLine();
             const SHAPE_LINE_CHAIN& oldChain = origLine.CLine();
+            if( newChain.PointCount() < 2 || oldChain.PointCount() < 2 )
+                continue;
+            // Preserve exact start/end connection coordinates when not using SMART_PADS,
+            // and never collapse an entire line to a single point.
+            if( !smartPads
+                && ( newChain.CPoint( 0 ) != oldChain.CPoint( 0 )
+                     || newChain.CLastPoint() != oldChain.CLastPoint() ) )
+                continue;
             bool                    sameChain = ( newChain.PointCount() == oldChain.PointCount() );
             for( int pi = 0; sameChain && pi < newChain.PointCount(); ++pi )
             {
@@ -2231,8 +2355,24 @@ json PnsSession::cmdOptimizeTracks( const json& req )
             break;
     }
 
+    m_board->SynchronizeNetsAndNetClasses( false );
     m_board->BuildConnectivity();
     resyncWorld();
+
+    // Connectivity regression guard: never allow track optimization to break existing connections.
+    int unroutedAfter = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+    if( unroutedAfter > unroutedInitial )
+    {
+        restoreTrackSnapshot( initialSnap );
+        totalReplaced = 0;
+        if( smartPads )
+        {
+            // Retry safely without SMART_PADS (preserving exact endpoints)
+            json retryReq = req;
+            retryReq["smart_pads"] = false;
+            return cmdOptimizeTracks( retryReq );
+        }
+    }
 
     return json{
         { "ok", true },
@@ -2260,8 +2400,11 @@ json PnsSession::cmdFillZones( const json& req )
         zones.push_back( z );
     }
 
+    m_board->SynchronizeNetsAndNetClasses( false );
+    reinitDrcEngine( m_rulesPath );
     ZONE_FILLER filler( m_board.get(), nullptr );
     bool        ok = zones.empty() ? true : filler.Fill( zones );
+    m_zonesStale = false;
 
     m_board->BuildConnectivity();
     resyncWorld();

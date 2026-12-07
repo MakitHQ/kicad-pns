@@ -1,11 +1,14 @@
 /*
- * High-level headless PNS routing, tuning, cleanup, zone-fill, and DRC session
- * over a KiCad 10.0.4 BOARD.
+ * High-level headless PNS routing, tuning, cleanup, zone-fill, DRC, and
+ * agent-repair session over a KiCad 10.0.4 BOARD.
  *
  * Licensed under GNU GPL v3.0 or later.
  */
 
 #pragma once
+
+#include "pns_handles.h"
+#include "pns_pathfinder.h"
 
 #include <nlohmann/json.hpp>
 
@@ -37,6 +40,32 @@ public:
     nlohmann::json handleCommand( const nlohmann::json& req );
 
 private:
+    struct TrackSnapshot
+    {
+        std::vector<std::unique_ptr<BOARD_ITEM>> tracks;
+        std::unordered_map<int, int>             netTrackCounts;
+    };
+
+    struct DrcRunSummary
+    {
+        int                    errorCount = 0;
+        int                    warningCount = 0;
+        int                    unconnectedCount = 0;
+        std::vector<DrcRecord> records;
+    };
+
+    struct PnsExecResult
+    {
+        bool                     success = false;
+        bool                     completed = false;
+        std::string              message;
+        VECTOR2I                 endPos{ 0, 0 };
+        PCB_LAYER_ID             endLayer = F_Cu;
+        std::vector<std::string> createdUuids;
+        std::vector<std::string> removedUuids;
+        std::vector<std::string> shovedNets;
+    };
+
     // Board lifecycle & inspection
     nlohmann::json cmdLoad( const nlohmann::json& req );
     nlohmann::json cmdSave( const nlohmann::json& req );
@@ -45,10 +74,11 @@ private:
     nlohmann::json cmdGetDesignRules( const nlohmann::json& req );
     nlohmann::json cmdSetDesignRules( const nlohmann::json& req );
 
-    // Snapshots
+    // Snapshots (supports numeric checkpoint_id and optional semantic name)
     nlohmann::json cmdCheckpoint( const nlohmann::json& req );
     nlohmann::json cmdRollback( const nlohmann::json& req );
     nlohmann::json cmdReleaseCheckpoint( const nlohmann::json& req );
+    nlohmann::json cmdListCheckpoints( const nlohmann::json& req );
 
     // One-shot routing, dragging, and length/skew tuning
     nlohmann::json cmdRouteTrack( const nlohmann::json& req );
@@ -79,6 +109,16 @@ private:
     // In-process KiCad 10 DRC
     nlohmann::json cmdRunDrc( const nlohmann::json& req );
 
+    // High-level agent-repair commands (implemented in pns_agent_cmds.cpp)
+    nlohmann::json cmdTriage( const nlohmann::json& req );
+    nlohmann::json cmdInspect( const nlohmann::json& req );
+    nlohmann::json cmdAutoRoute( const nlohmann::json& req );
+    nlohmann::json cmdEditLocal( const nlohmann::json& req );
+    nlohmann::json cmdPolish( const nlohmann::json& req );
+    nlohmann::json cmdFindViaSpots( const nlohmann::json& req );
+    nlohmann::json cmdRenderView( const nlohmann::json& req );
+
+    // Shared internal helpers
     void           ensureLoaded() const;
     void           resetBoard();
     void           initRouter();
@@ -87,8 +127,28 @@ private:
     nlohmann::json serializeWipState() const;
     nlohmann::json serializeDesignRules() const;
 
+    TrackSnapshot  takeTrackSnapshot() const;
+    void           restoreTrackSnapshot( const TrackSnapshot& snap );
+    DrcRunSummary  runDrcInternal( bool includeWarnings, bool refreshHandles,
+                                   bool ignoreCopperZones = false );
+    PnsExecResult  executePnsWaypoints( const VECTOR2I& startPos, PCB_LAYER_ID startLayer,
+                                        const std::vector<RouteWaypoint>& waypoints,
+                                        int netCode, const std::string& modeStr,
+                                        bool diffPair, double widthMm, double diffPairGapMm,
+                                        double viaDiaMm, double viaDrillMm, bool atomic );
+    bool           routeSingleOpenWithFallback( const ResolvedAnchor& from, const ResolvedAnchor& to,
+                                                const std::string& modeStr, bool diffPair,
+                                                const std::vector<PCB_LAYER_ID>& preferLayers,
+                                                double widthMm, double diffPairGapMm,
+                                                double viaDiaMm, double viaDrillMm,
+                                                PnsExecResult& outExec,
+                                                PathfinderResult* outPf = nullptr );
+
     struct Checkpoint
     {
+        int64_t                                  id = 0;
+        std::string                              name;
+        int                                      unroutedCount = 0;
         std::vector<std::unique_ptr<BOARD_ITEM>> tracks;
     };
 
@@ -99,12 +159,16 @@ private:
     std::unique_ptr<PNS::ROUTER>           m_router;
     std::unique_ptr<PNS::ROUTING_SETTINGS> m_settings;
 
+    HandleRegistry m_handles;
+
     std::string m_boardPath;
     std::string m_projectPath;
     std::string m_rulesPath;
 
     bool m_interactiveRouting = false;
+    bool m_zonesStale = false;
 
-    int64_t                                 m_nextCheckpointId = 1;
-    std::unordered_map<int64_t, Checkpoint> m_checkpoints;
+    int64_t                                      m_nextCheckpointId = 1;
+    std::unordered_map<int64_t, Checkpoint>      m_checkpoints;
+    std::unordered_map<std::string, int64_t>     m_namedCheckpoints;
 };

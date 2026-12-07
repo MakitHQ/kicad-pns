@@ -8,3 +8,5 @@ third_party/kicad/
 *.dylib
 *.so
 examples/out/
+mcp/node_modules/
+mcp/dist/

@@ -39,6 +39,10 @@ add_executable( kicad-pns
     main.cpp
     pns_headless_iface.cpp
     pns_session.cpp
+    pns_handles.cpp
+    pns_pathfinder.cpp
+    pns_render.cpp
+    pns_agent_cmds.cpp
     headless_stubs.cpp
     ${CMAKE_SOURCE_DIR}/3d-viewer/3d_viewer/eda_3d_viewer_settings.cpp
     ${KICAD_PNS_DRC_SRCS}
@@ -58,6 +62,7 @@ target_compile_definitions( kicad-pns PRIVATE
 
 target_include_directories( kicad-pns PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_PREFIX_PATH}/include
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/common
     ${CMAKE_SOURCE_DIR}/pcbnew
@@ -93,6 +98,7 @@ target_link_libraries( kicad-pns PRIVATE
     nlohmann_json
     ${wxWidgets_LIBRARIES}
     ${PYTHON_LIBRARIES}
+    ${CAIRO_LIBRARIES}
 )
 
 if( APPLE )
