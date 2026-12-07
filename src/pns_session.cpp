@@ -2160,7 +2160,9 @@ json PnsSession::cmdCleanupTracks( const json& req )
     bool deleteTracksInPads = req.value( "delete_tracks_in_pads", true );
     bool deleteDanglingVias = req.value( "delete_dangling_vias", true );
 
-    size_t beforeCount = m_board->Tracks().size();
+    size_t        beforeCount = m_board->Tracks().size();
+    int           unroutedInitial = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+    TrackSnapshot initialSnap = takeTrackSnapshot();
 
     class HEADLESS_COMMIT : public COMMIT
     {
@@ -2205,12 +2207,21 @@ json PnsSession::cmdCleanupTracks( const json& req )
     m_board->BuildConnectivity();
     resyncWorld();
 
+    int cleanupActions = static_cast<int>( items.size() );
+    int unroutedAfter = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+    if( unroutedAfter > unroutedInitial )
+    {
+        restoreTrackSnapshot( initialSnap );
+        cleanupActions = 0;
+        unroutedAfter = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+    }
+
     return json{
         { "ok", true },
         { "before_track_count", static_cast<int>( beforeCount ) },
         { "after_track_count", static_cast<int>( m_board->Tracks().size() ) },
-        { "cleanup_actions", static_cast<int>( items.size() ) },
-        { "unrouted_count", static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) ) }
+        { "cleanup_actions", cleanupActions },
+        { "unrouted_count", unroutedAfter }
     };
 }
 

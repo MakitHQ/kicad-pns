@@ -461,10 +461,12 @@ PnsSession::DrcRunSummary PnsSession::runDrcInternal( bool includeWarnings, bool
                     return;
 
                 // During intermediate routing regression checks, ignore stale copper-pour zone
-                // clearance/shorting against newly added tracks (refilling zones in polish resolves them).
+                // clearance/shorting/hole-clearance against newly added tracks and vias
+                // (refilling zones in polish resolves them cleanly).
                 if( ignoreCopperZones && !copperZoneUuids.empty()
                     && ( item->GetErrorCode() == DRCE_CLEARANCE
-                         || item->GetErrorCode() == DRCE_SHORTING_ITEMS ) )
+                         || item->GetErrorCode() == DRCE_SHORTING_ITEMS
+                         || item->GetErrorCode() == DRCE_HOLE_CLEARANCE ) )
                 {
                     for( const KIID& id : item->GetIDs() )
                     {
@@ -649,10 +651,62 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
         const RouteWaypoint& wp = waypoints[i];
         bool                 last = ( i + 1 == waypoints.size() );
 
+        // Look ahead: if next waypoint is a layer switch at (nearly) the same position as wp,
+        // place the via together with the incoming segment into wp.pos so KiCad 10 LINE_PLACER
+        // enters the mid-route continuation path (l.SegmentCount() >= 1) instead of terminating on an empty line!
+        bool viaAtEndOfThisLeg = false;
+        PCB_LAYER_ID nextLayerAfterVia = curLayer;
+        if( !last && wp.layer == curLayer && waypoints[i + 1].layer != curLayer
+            && ( waypoints[i + 1].pos - wp.pos ).EuclideanNorm() <= nmFromMm( 0.15 ) )
+        {
+            viaAtEndOfThisLeg = true;
+            nextLayerAfterVia = waypoints[i + 1].layer;
+        }
+
+        // Helper to restart PNS routing from a committed mid-route via on a new layer
+        auto restartFromCommittedVia = [&]( const VECTOR2I& vpos, PCB_LAYER_ID newLayer ) -> bool {
+            m_router->CommitRouting();
+            if( m_router->RoutingInProgress() )
+                m_router->StopRouting();
+            m_board->BuildConnectivity();
+            resyncWorld();
+
+            int        pnsNewL = m_iface->GetPNSLayerFromBoardLayer( newLayer );
+            PNS::ITEM* viaItem = pickItemForPns( *m_router, vpos, explicitNet, pnsNewL, true );
+            VECTOR2I   vSnap = viaItem ? snapPosToPnsItem( viaItem, vpos ) : vpos;
+
+            PNS::SIZES_SETTINGS rs( m_router->Sizes() );
+            m_iface->SetStartLayerFromPCBNew( newLayer );
+            m_iface->ImportSizes( rs, viaItem, explicitNet, VECTOR2D( vSnap ) );
+            if( widthMm > 0.0 )
+            {
+                if( diffPair )
+                    rs.SetDiffPairWidth( nmFromMm( widthMm ) );
+                else
+                {
+                    rs.SetTrackWidth( nmFromMm( widthMm ) );
+                    rs.SetTrackWidthIsExplicit( true );
+                }
+            }
+            if( viaDiaMm > 0.0 )
+                rs.SetViaDiameter( nmFromMm( viaDiaMm ) );
+            if( viaDrillMm > 0.0 )
+                rs.SetViaDrill( nmFromMm( viaDrillMm ) );
+            m_router->UpdateSizes( rs );
+            m_router->SetMode( diffPair ? PNS::PNS_MODE_ROUTE_DIFF_PAIR : PNS::PNS_MODE_ROUTE_SINGLE );
+
+            if( !m_router->StartRouting( vSnap, viaItem, pnsNewL ) )
+                return false;
+            m_router->Move( vSnap, viaItem );
+            curLayer = newLayer;
+            reached = vSnap;
+            startItem = viaItem;
+            return true;
+        };
+
+        // Case A: Layer switch needed BEFORE moving to wp.pos (e.g. via right at startSnap or non-collocated layer change)
         if( wp.layer != curLayer )
         {
-            // Preserve netclass via diameter/drill already imported by ImportSizes();
-            // only override when caller explicitly supplied via_diameter_mm / via_drill_mm.
             PNS::SIZES_SETTINGS vs( m_router->Sizes() );
             if( viaDiaMm > 0.0 )
                 vs.SetViaDiameter( nmFromMm( viaDiaMm ) );
@@ -673,11 +727,10 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
             {
                 FAILED,
                 PLACED,
-                COMPLETED
+                COMMIT_AND_RESTART
             };
 
             auto tryPlaceViaAt = [&]( const VECTOR2I& vpos ) -> ViaRes {
-                // First move without via placement so LINE_PLACER has a valid m_currentNode
                 if( m_router->IsPlacingVia() )
                     m_router->ToggleViaPlacement();
                 for( const VECTOR2I& q : stepPoints( reached, vpos ) )
@@ -693,7 +746,7 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
                 m_router->Move( vpos, nullptr );
                 bool fixRet = m_router->FixRoute( vpos, nullptr, false, false );
                 if( fixRet )
-                    return ViaRes::COMPLETED;
+                    return ViaRes::COMMIT_AND_RESTART;
                 if( !m_router->Placer() || !m_router->Placer()->CurrentNode( false ) )
                     return ViaRes::FAILED;
                 if( ( m_router->Placer()->CurrentEnd() - vpos ).EuclideanNorm() <= tol
@@ -705,7 +758,6 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
             ViaRes viaRes = tryPlaceViaAt( reached );
             if( viaRes == ViaRes::FAILED )
             {
-                // Cancel pending via toggle and try nearest KiCad-verified legal via spot
                 if( m_router->IsPlacingVia() )
                     m_router->ToggleViaPlacement();
                 auto spots = PnsPathfinder::findViaSpots( *m_board, *m_router, *m_iface, reached,
@@ -737,13 +789,26 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
                 }
             }
 
-            if( viaRes == ViaRes::COMPLETED )
+            if( viaRes == ViaRes::COMMIT_AND_RESTART )
             {
-                done = true;
-                break;
+                // Empty-line via: commit the via, then either finish (if already at destination) or restart routing on wp.layer!
+                bool atFinal = last && ( wp.pos - reached ).EuclideanNorm() <= nmFromMm( 0.15 );
+                if( atFinal )
+                {
+                    done = true;
+                    break;
+                }
+                if( !restartFromCommittedVia( reached, wp.layer ) )
+                {
+                    ok = false;
+                    out.message = "Placed via on " + layerNameOf( *m_board, wp.layer )
+                                  + " but failed to resume routing from via";
+                    break;
+                }
+                if( !last && ( wp.pos - reached ).EuclideanNorm() <= tol )
+                    continue;
             }
-
-            if( viaRes == ViaRes::FAILED )
+            else if( viaRes == ViaRes::FAILED )
             {
                 ok = false;
                 out.message = "Could not place via to " + layerNameOf( *m_board, wp.layer )
@@ -751,15 +816,15 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
                               + std::to_string( round3( mmFromNm( reached.y ) ) ) + ")";
                 break;
             }
-
-            m_router->SwitchLayer( m_iface->GetPNSLayerFromBoardLayer( wp.layer ) );
-            curLayer = wp.layer;
-            if( m_router->Placer() )
-                reached = m_router->Placer()->CurrentEnd();
-
-            // If this waypoint was purely the layer-switch node at the same position, continue
-            if( !last && ( wp.pos - reached ).EuclideanNorm() <= tol )
-                continue;
+            else
+            {
+                m_router->SwitchLayer( m_iface->GetPNSLayerFromBoardLayer( wp.layer ) );
+                curLayer = wp.layer;
+                if( m_router->Placer() )
+                    reached = m_router->Placer()->CurrentEnd();
+                if( !last && ( wp.pos - reached ).EuclideanNorm() <= tol )
+                    continue;
+            }
         }
 
         if( !m_router->Placer() || !m_router->Placer()->CurrentNode( false ) )
@@ -769,13 +834,123 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
             break;
         }
 
-        PNS::ITEM* endItem = last
+        PNS::ITEM* endItem = ( last && !viaAtEndOfThisLeg )
                                      ? pickItemForPns( *m_router, wp.pos, net, m_router->GetCurrentLayer() )
                                      : nullptr;
         if( endItem == startItem )
             endItem = nullptr;
 
         VECTOR2I endSnap = endItem ? snapPosToPnsItem( endItem, wp.pos ) : wp.pos;
+
+        // Case B: Combined incoming leg + via placement in one KiCad FixRoute() call!
+        if( viaAtEndOfThisLeg )
+        {
+            PNS::SIZES_SETTINGS vs( m_router->Sizes() );
+            if( viaDiaMm > 0.0 )
+                vs.SetViaDiameter( nmFromMm( viaDiaMm ) );
+            else if( vs.ViaDiameter() <= 0 )
+                vs.SetViaDiameter( bds.GetCurrentViaSize() );
+            if( viaDrillMm > 0.0 )
+                vs.SetViaDrill( nmFromMm( viaDrillMm ) );
+            else if( vs.ViaDrill() <= 0 )
+                vs.SetViaDrill( bds.GetCurrentViaDrill() );
+            vs.SetViaType( VIATYPE::THROUGH );
+            vs.ClearLayerPairs();
+            int pnsFromL = m_iface->GetPNSLayerFromBoardLayer( curLayer );
+            int pnsToL = m_iface->GetPNSLayerFromBoardLayer( nextLayerAfterVia );
+            vs.AddLayerPair( std::min( pnsFromL, pnsToL ), std::max( pnsFromL, pnsToL ) );
+            m_router->UpdateSizes( vs );
+
+            auto tryLegWithVia = [&]( const VECTOR2I& vtarget ) -> int {
+                // Returns: 0 = failed, 1 = placed & continuing, 2 = committed & needs restart
+                if( m_router->IsPlacingVia() )
+                    m_router->ToggleViaPlacement();
+                auto pts = stepPoints( reached, vtarget );
+                for( size_t pi = 0; pi < pts.size(); ++pi )
+                {
+                    if( !m_router->Placer() || !m_router->Placer()->CurrentNode( false ) )
+                        return 0;
+                    if( pi + 1 == pts.size() && !m_router->IsPlacingVia() )
+                        m_router->ToggleViaPlacement();
+                    m_router->Move( pts[pi], nullptr );
+                }
+                bool fixRet = m_router->FixRoute( vtarget, nullptr, false, false );
+                if( fixRet )
+                    return 2;
+                if( !m_router->Placer() || !m_router->Placer()->CurrentNode( false ) )
+                    return 0;
+                if( !m_router->IsPlacingVia()
+                    && ( m_router->Placer()->CurrentEnd() - vtarget ).EuclideanNorm() <= nmFromMm( 0.60 ) )
+                    return 1;
+                return 0;
+            };
+
+            int legViaRes = tryLegWithVia( endSnap );
+            if( legViaRes == 0 )
+            {
+                if( m_router->IsPlacingVia() )
+                    m_router->ToggleViaPlacement();
+                auto spots = PnsPathfinder::findViaSpots( *m_board, *m_router, *m_iface, endSnap,
+                                                          netCode,
+                                                          viaDiaMm > 0 ? nmFromMm( viaDiaMm ) : 0,
+                                                          viaDrillMm > 0 ? nmFromMm( viaDrillMm ) : 0,
+                                                          2.0, 4 );
+                for( const ViaSpot& sp : spots )
+                {
+                    if( !m_router->Placer() || !m_router->Placer()->CurrentNode( false ) )
+                        break;
+                    legViaRes = tryLegWithVia( sp.pos );
+                    if( legViaRes != 0 )
+                    {
+                        endSnap = sp.pos;
+                        break;
+                    }
+                    if( m_router->IsPlacingVia() )
+                        m_router->ToggleViaPlacement();
+                }
+            }
+
+            if( legViaRes == 0 )
+            {
+                ok = false;
+                out.message = "Could not place leg+via to " + layerNameOf( *m_board, nextLayerAfterVia )
+                              + " near (" + std::to_string( round3( mmFromNm( endSnap.x ) ) ) + ", "
+                              + std::to_string( round3( mmFromNm( endSnap.y ) ) ) + ")";
+                break;
+            }
+            else if( legViaRes == 2 )
+            {
+                if( m_router->Placer() )
+                    reached = m_router->Placer()->CurrentEnd();
+                else
+                    reached = endSnap;
+
+                bool nextIsFinal = ( i + 1 == waypoints.size() - 1 );
+                if( nextIsFinal && ( waypoints[i + 1].pos - reached ).EuclideanNorm() <= nmFromMm( 0.15 ) )
+                {
+                    done = true;
+                    break;
+                }
+                if( !restartFromCommittedVia( reached, nextLayerAfterVia ) )
+                {
+                    ok = false;
+                    out.message = "Committed via on " + layerNameOf( *m_board, nextLayerAfterVia )
+                                  + " but could not resume routing";
+                    break;
+                }
+                ++i; // consume the paired layer-switch waypoint
+                continue;
+            }
+            else
+            {
+                m_router->SwitchLayer( m_iface->GetPNSLayerFromBoardLayer( nextLayerAfterVia ) );
+                curLayer = nextLayerAfterVia;
+                if( m_router->Placer() )
+                    reached = m_router->Placer()->CurrentEnd();
+                ++i; // consume the paired layer-switch waypoint
+                continue;
+            }
+        }
 
         for( const VECTOR2I& q : stepPoints( reached, endSnap ) )
             m_router->Move( q, q == endSnap ? endItem : nullptr );
@@ -1817,7 +1992,8 @@ json PnsSession::cmdAutoRoute( const json& req )
     TrackSnapshot beforeSnap = takeTrackSnapshot();
     int           unroutedBefore = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
     int           targetOpensBefore = openCountForNet( *m_board, targetNetCode );
-    int           drcErrorsBefore = guardRegression ? runDrcInternal( false, false, true ).errorCount : 0;
+    DrcRunSummary drcBefore = guardRegression ? runDrcInternal( false, false, true ) : DrcRunSummary{};
+    int           drcErrorsBefore = drcBefore.errorCount;
 
     // 3. Optional displacement (atomic swap_route!)
     bool hasDisplacement = ( req.contains( "displace_nets" ) && req["displace_nets"].is_array()
@@ -2033,10 +2209,12 @@ json PnsSession::cmdAutoRoute( const json& req )
     m_handles.syncTracksAndVias( *m_board );
     m_handles.refreshOpens( *m_board );
 
-    int  unroutedAfter = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
-    int  drcErrorsAfter = guardRegression ? runDrcInternal( false, false, true ).errorCount : drcErrorsBefore;
-    bool regressionTriggered = false;
-    std::string failReason;
+    int           unroutedAfter = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+    DrcRunSummary drcAfter = guardRegression ? runDrcInternal( false, false, true ) : drcBefore;
+    int           drcErrorsAfter = drcAfter.errorCount;
+    bool          regressionTriggered = false;
+    std::string   failReason;
+    json          newDrcTypes = json::object();
 
     if( !targetRouted )
     {
@@ -2053,8 +2231,23 @@ json PnsSession::cmdAutoRoute( const json& req )
     {
         regressionTriggered = true;
         if( drcErrorsAfter > drcErrorsBefore )
+        {
             failReason = "Regression guard triggered: DRC errors increased from "
                          + std::to_string( drcErrorsBefore ) + " to " + std::to_string( drcErrorsAfter );
+            std::map<std::string, int> beforeCounts, afterCounts;
+            for( const DrcRecord& r : drcBefore.records )
+                if( r.severity == "error" )
+                    beforeCounts[r.type]++;
+            for( const DrcRecord& r : drcAfter.records )
+                if( r.severity == "error" )
+                    afterCounts[r.type]++;
+            for( const auto& [t, cnt] : afterCounts )
+            {
+                int delta = cnt - beforeCounts[t];
+                if( delta > 0 )
+                    newDrcTypes[t] = delta;
+            }
+        }
         else
             failReason = "Regression guard triggered: unrouted count did not decrease ("
                          + std::to_string( unroutedBefore ) + " -> " + std::to_string( unroutedAfter ) + ")";
@@ -2099,12 +2292,14 @@ json PnsSession::cmdAutoRoute( const json& req )
             suggestion = "Inspect this region with render_image=true; consider moving a nearby via or widening displace_nets.";
         }
 
-        return json{
+        json failOut{
             { "ok", true },
             { "success", false },
             { "rolled_back", true },
             { "net", targetNetName },
             { "reason", failReason },
+            { "exec_reached_mm", { round3( mmFromNm( targetExec.endPos.x ) ), round3( mmFromNm( targetExec.endPos.y ) ) } },
+            { "exec_end_layer", layerNameOf( *m_board, targetExec.endLayer ) },
             { "unrouted_before", unroutedBefore },
             { "unrouted_after", unroutedBefore },
             { "drc_errors_before", drcErrorsBefore },
@@ -2115,6 +2310,9 @@ json PnsSession::cmdAutoRoute( const json& req )
             { "failed_restore_nets", failedRestoreNets },
             { "suggestion", suggestion }
         };
+        if( !newDrcTypes.empty() )
+            failOut["new_drc_types"] = newDrcTypes;
+        return failOut;
     }
 
     // Success! Mark zones stale if board has filled copper zones (polish will refill them)
@@ -2434,6 +2632,20 @@ json PnsSession::cmdPolish( const json& req )
         linesOptimized = optRes.value( "lines_optimized", 0 );
     }
 
+    // Refill stale copper zones before track cleanup so TRACKS_CLEANER never deletes a
+    // bridge track that appears redundant only under an outdated zone fill.
+    bool preFilledZones = false;
+    if( doFillZones && doCleanup )
+    {
+        json zReq = json::object();
+        if( req.contains( "nets" ) )
+            zReq["nets"] = req["nets"];
+        json zRes = cmdFillZones( zReq );
+        filledZones = zRes.value( "filled_zones", 0 );
+        m_zonesStale = false;
+        preFilledZones = true;
+    }
+
     if( doCleanup )
     {
         json clnReq = json::object();
@@ -2443,7 +2655,7 @@ json PnsSession::cmdPolish( const json& req )
         cleanupActions = clnRes.value( "cleanup_actions", 0 );
     }
 
-    if( doFillZones )
+    if( doFillZones && ( !preFilledZones || cleanupActions > 0 ) )
     {
         json zReq = json::object();
         if( req.contains( "nets" ) )
