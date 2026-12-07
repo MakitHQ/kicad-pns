@@ -1,0 +1,417 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b91f5289..851ae9b5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -136,6 +136,15 @@ option( KICAD_UPDATE_CHECK
+     "Build in update check"
+     ON )
+ 
++option( KICAD_HEADLESS_PNS_ONLY
++    "Build only the standalone headless kicad-pns executable"
++    OFF )
++set( KICAD_PNS_SRC_DIR "" CACHE PATH "Path to external headless kicad-pns source directory" )
++
++if( KICAD_HEADLESS_PNS_ONLY )
++    add_compile_definitions( KICAD_HEADLESS_PNS_ONLY )
++endif()
++
+ cmake_dependent_option( KICAD_WAYLAND
+     "Support Wayland features"
+     ON "UNIX_NOT_APPLE"
+@@ -880,6 +889,7 @@ find_package( Fontconfig REQUIRED )
+ # Include MinGW resource compiler.
+ include( MinGWResourceCompiler )
+ 
++if( NOT KICAD_HEADLESS_PNS_ONLY )
+ # Find ngspice library, required for integrated circuit simulator
+ find_package( ngspice REQUIRED )
+ 
+@@ -897,6 +907,7 @@ if( OCC_VERSION_STRING VERSION_LESS 7.5.0 )
+                          "================================================================\n")
+ endif()
+ include_directories( SYSTEM ${OCC_INCLUDE_DIR} )
++endif()
+ 
+ # Try to find Protobuf with modern approach first, fallback to legacy if needed
+ set( _protobuf_found FALSE )
+@@ -954,9 +965,11 @@ set( INC_AFTER
+ # Find Python and other scripting resources
+ #
+ 
++if( NOT KICAD_HEADLESS_PNS_ONLY )
+ # SWIG 4.0 or later require for proper C++11 support.
+ find_package( SWIG 4.0 REQUIRED )
+ include( ${SWIG_USE_FILE} )
++endif()
+ 
+ set( PythonInterp_FIND_VERSION 3.6 )
+ set( PythonLibs_FIND_VERSION 3.6 )
+@@ -1219,6 +1232,19 @@ list( APPEND CMAKE_CTEST_ARGUMENTS "--output-on-failure" )
+ #================================================
+ 
+ # Binaries ( CMake targets )
++if( KICAD_HEADLESS_PNS_ONLY )
++    add_subdirectory( api )
++    add_subdirectory( resources )
++    add_subdirectory( thirdparty )
++    add_subdirectory( libs )
++    add_subdirectory( scripting )
++    add_subdirectory( common )
++    add_subdirectory( pcbnew/connectivity )
++    add_subdirectory( pcbnew/router )
++    if( KICAD_PNS_SRC_DIR )
++        add_subdirectory( "${KICAD_PNS_SRC_DIR}" kicad_pns )
++    endif()
++else()
+ add_subdirectory( api )
+ add_subdirectory( resources )
+ add_subdirectory( thirdparty )
+@@ -1237,6 +1263,7 @@ add_subdirectory( cvpcb )               # must be after pcbnew
+ add_subdirectory( kicad )               # should follow pcbnew, eeschema, api
+ add_subdirectory( tools )
+ add_subdirectory( utils )
++endif()
+ 
+ if( KICAD_BUILD_QA_TESTS )
+     add_subdirectory( qa )
+@@ -1252,7 +1279,7 @@ if( KICAD_BUILD_I18N )
+     add_subdirectory( translation )
+ endif()
+ 
+-if( APPLE )
++if( APPLE AND NOT KICAD_HEADLESS_PNS_ONLY )
+     set( KICAD_OSX_CODESIGN ON
+             CACHE BOOL "Sign KiCad.app on macOS" FORCE )
+     set( KICAD_OSX_SIGNING_ID "-"
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index 6fcf32f3..1643f3ee 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -1091,7 +1091,7 @@ target_link_libraries( pcbcommon PUBLIC
+     zint
+ )
+ 
+-if( APPLE OR NOT UNIX )
++if( ( APPLE OR NOT UNIX ) AND NOT KICAD_HEADLESS_PNS_ONLY )
+     # On Windows/MacOS, the SpaceMouse support is provided by the navlib subdirectory
+     message( STATUS "Including 3Dconnexion SpaceMouse navigation support in pcbcommon" )
+     add_subdirectory( ../pcbnew/navlib ./navlib)
+diff --git a/common/build_version.cpp b/common/build_version.cpp
+index f8218e38..f0329e82 100644
+--- a/common/build_version.cpp
++++ b/common/build_version.cpp
+@@ -41,9 +41,11 @@
+ extern std::string GetKicadCurlVersion();
+ extern std::string GetCurlLibVersion();
+ 
++#ifndef KICAD_HEADLESS_PNS_ONLY
+ #include <Standard_Version.hxx>
+ 
+ #include <ngspice/sharedspice.h>
++#endif
+ 
+ // The include file version.h is always created even if the repo version cannot be
+ // determined.  In this case KICAD_VERSION_FULL will default to the KICAD_VERSION
+@@ -305,9 +307,12 @@ wxString GetVersionInfoData( const wxString& aTitle, bool aHtml, bool aBrief )
+          << ( BOOST_VERSION / 100 % 1000 ) << wxT( "." )
+          << ( BOOST_VERSION % 100 ) << eol;
+ 
++#ifndef KICAD_HEADLESS_PNS_ONLY
+     aMsg << indent4 << "OCC: " << OCC_VERSION_COMPLETE << eol;
++#endif
+     aMsg << indent4 << "Curl: " << GetCurlLibVersion() << eol;
+ 
++#ifndef KICAD_HEADLESS_PNS_ONLY
+ #if defined( NGSPICE_BUILD_VERSION )
+     aMsg << indent4 << "ngspice: " << NGSPICE_BUILD_VERSION << eol;
+ #elif defined( NGSPICE_HAVE_CONFIG_H )
+@@ -318,6 +323,7 @@ wxString GetVersionInfoData( const wxString& aTitle, bool aHtml, bool aBrief )
+     aMsg << indent4 << "ngspice: " << NGSPICE_PACKAGE_VERSION << eol;
+ #else
+     aMsg << indent4 << "ngspice: " << "unknown" << eol;
++#endif
+ #endif
+ 
+     aMsg << indent4 << "Compiler: ";
+diff --git a/pcbnew/router/CMakeLists.txt b/pcbnew/router/CMakeLists.txt
+index e1c1b6ee..17961ea5 100644
+--- a/pcbnew/router/CMakeLists.txt
++++ b/pcbnew/router/CMakeLists.txt
+@@ -98,6 +98,50 @@ set( PCBNEW_PNS_QA_SRCS
+ )
+ 
+ 
++if( KICAD_HEADLESS_PNS_ONLY )
++    set( PCBNEW_PNS_HEADLESS_SRCS
++        time_limit.cpp
++        pns_kicad_iface.cpp
++        pns_algo_base.cpp
++        pns_arc.cpp
++        pns_component_dragger.cpp
++        pns_diff_pair.cpp
++        pns_diff_pair_placer.cpp
++        pns_dp_meander_placer.cpp
++        pns_dragger.cpp
++        pns_hole.cpp
++        pns_index.cpp
++        pns_item.cpp
++        pns_itemset.cpp
++        pns_line.cpp
++        pns_line_placer.cpp
++        pns_logger.cpp
++        pns_meander.cpp
++        pns_meander_placer.cpp
++        pns_meander_placer_base.cpp
++        pns_meander_skew_placer.cpp
++        pns_mouse_trail_tracer.cpp
++        pns_node.cpp
++        pns_optimizer.cpp
++        pns_router.cpp
++        pns_routing_settings.cpp
++        pns_shove.cpp
++        pns_sizes_settings.cpp
++        pns_solid.cpp
++        pns_topology.cpp
++        pns_utils.cpp
++        pns_via.cpp
++        pns_walkaround.cpp
++        pns_multi_dragger.cpp
++    )
++
++    add_library( pnsrouter_headless STATIC ${PCBNEW_PNS_HEADLESS_SRCS} )
++    target_compile_definitions( pnsrouter_headless PRIVATE PNS_HEADLESS_BUILD )
++    add_dependencies( pnsrouter_headless pcbcommon )
++    target_link_libraries( pnsrouter_headless PRIVATE common )
++    return()
++endif()
++
+ add_library( pnsrouter STATIC ${PCBNEW_PNS_SRCS} )
+ add_library( pnsrouter_qa STATIC ${PCBNEW_PNS_QA_SRCS} )
+ 
+diff --git a/pcbnew/router/pns_kicad_iface.cpp b/pcbnew/router/pns_kicad_iface.cpp
+index 097d6853..a3054039 100644
+--- a/pcbnew/router/pns_kicad_iface.cpp
++++ b/pcbnew/router/pns_kicad_iface.cpp
+@@ -37,18 +37,19 @@
+ #include <pcb_table.h>
+ #include <pcb_tablecell.h>
+ #include <pcb_dimension.h>
+-#include <board_commit.h>
+ #include <eda_group.h>
+ #include <layer_ids.h>
+ #include <optional>
++#include <settings/app_settings.h>
++#ifndef PNS_HEADLESS_BUILD
++#include <board_commit.h>
+ #include <kidialog.h>
+ #include <tools/pcb_tool_base.h>
+ #include <tools/pcb_selection_tool.h>
+ #include <tool/tool_manager.h>
+-#include <settings/app_settings.h>
+-
+ #include <gal/graphics_abstraction_layer.h>
+ #include <pcb_painter.h>
++#endif
+ 
+ #include <geometry/shape.h>
+ #include <geometry/shape_line_chain.h>
+@@ -80,7 +81,9 @@
+ #include "pns_node.h"
+ #include "pns_router.h"
+ #include "pns_debug_decorator.h"
++#ifndef PNS_HEADLESS_BUILD
+ #include "router_preview_item.h"
++#endif
+ 
+ typedef VECTOR2I::extended_type ecoord;
+ 
+@@ -1383,6 +1386,7 @@ bool PNS_PCBNEW_RULE_RESOLVER::DpNetPair( const PNS::ITEM* aItem, PNS::NET_HANDL
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ class PNS_PCBNEW_DEBUG_DECORATOR: public PNS::DEBUG_DECORATOR
+ {
+ public:
+@@ -1544,6 +1548,7 @@ private:
+ 
+     double m_depth;
+ };
++#endif
+ 
+ 
+ PNS::DEBUG_DECORATOR* PNS_KICAD_IFACE_BASE::GetDebugDecorator()
+@@ -1562,6 +1567,7 @@ PNS_KICAD_IFACE_BASE::PNS_KICAD_IFACE_BASE()
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ PNS_KICAD_IFACE::PNS_KICAD_IFACE()
+ {
+     m_tool = nullptr;
+@@ -1569,6 +1575,7 @@ PNS_KICAD_IFACE::PNS_KICAD_IFACE()
+     m_previewItems = nullptr;
+     m_commitFlags = 0;
+ }
++#endif
+ 
+ 
+ PNS_KICAD_IFACE_BASE::~PNS_KICAD_IFACE_BASE()
+@@ -1578,6 +1585,7 @@ PNS_KICAD_IFACE_BASE::~PNS_KICAD_IFACE_BASE()
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ PNS_KICAD_IFACE::~PNS_KICAD_IFACE()
+ {
+     if( m_previewItems )
+@@ -1586,6 +1594,7 @@ PNS_KICAD_IFACE::~PNS_KICAD_IFACE()
+         delete m_previewItems;
+     }
+ }
++#endif
+ 
+ 
+ std::vector<std::unique_ptr<PNS::SOLID>> PNS_KICAD_IFACE_BASE::syncPad( PAD* aPad )
+@@ -1881,11 +1890,15 @@ bool PNS_KICAD_IFACE_BASE::syncZone( PNS::NODE* aWorld, ZONE* aZone, SHAPE_POLY_
+         UNITS_PROVIDER unitsProvider( pcbIUScale, GetUnits() );
+         msg.Printf( _( "%s is malformed." ), aZone->GetItemDescription( &unitsProvider, true ) );
+ 
++#ifdef PNS_HEADLESS_BUILD
++        wxLogWarning( wxT( "%s" ), msg );
++#else
+         KIDIALOG dlg( nullptr, msg, KIDIALOG::KD_WARNING );
+         dlg.ShowDetailedText( _( "This zone cannot be handled by the router.\n"
+                                  "Please verify it is not a self-intersecting polygon." ) );
+         dlg.DoNotShowCheckbox( __FILE__, __LINE__ );
+         dlg.ShowModal();
++#endif
+ 
+         return false;
+     }
+@@ -2123,6 +2136,7 @@ bool PNS_KICAD_IFACE_BASE::IsKicadCopperLayer( PCB_LAYER_ID aKicadLayer ) const
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ bool PNS_KICAD_IFACE::IsAnyLayerVisible( const PNS_LAYER_RANGE& aLayer ) const
+ {
+     if( !m_view )
+@@ -2136,6 +2150,7 @@ bool PNS_KICAD_IFACE::IsAnyLayerVisible( const PNS_LAYER_RANGE& aLayer ) const
+ 
+     return false;
+ }
++#endif
+ 
+ 
+ bool PNS_KICAD_IFACE_BASE::IsFlashedOnLayer( const PNS::ITEM* aItem, int aLayer ) const
+@@ -2230,6 +2245,7 @@ bool PNS_KICAD_IFACE_BASE::IsFlashedOnLayer( const PNS::ITEM* aItem, const PNS_L
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ bool PNS_KICAD_IFACE::IsItemVisible( const PNS::ITEM* aItem ) const
+ {
+     // by default, all items are visible (new ones created by the router have parent == NULL
+@@ -2259,6 +2275,7 @@ bool PNS_KICAD_IFACE::IsItemVisible( const PNS::ITEM* aItem ) const
+ 
+     return false;
+ }
++#endif
+ 
+ 
+ void PNS_KICAD_IFACE_BASE::SyncWorld( PNS::NODE *aWorld )
+@@ -2424,6 +2441,7 @@ void PNS_KICAD_IFACE_BASE::SyncWorld( PNS::NODE *aWorld )
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ void PNS_KICAD_IFACE::EraseView()
+ {
+     for( BOARD_ITEM* item : m_hiddenItems )
+@@ -2440,6 +2458,7 @@ void PNS_KICAD_IFACE::EraseView()
+     if( m_debugDecorator )
+         m_debugDecorator->Clear();
+ }
++#endif
+ 
+ 
+ void PNS_KICAD_IFACE_BASE::SetDebugDecorator( PNS::DEBUG_DECORATOR *aDec )
+@@ -2448,6 +2467,7 @@ void PNS_KICAD_IFACE_BASE::SetDebugDecorator( PNS::DEBUG_DECORATOR *aDec )
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ void PNS_KICAD_IFACE::DisplayItem( const PNS::ITEM* aItem, int aClearance, bool aEdit, int aFlags )
+ {
+        if( aItem->IsVirtual() )
+@@ -2586,6 +2606,7 @@ void PNS_KICAD_IFACE::HideItem( PNS::ITEM* aItem )
+         }
+     }
+ }
++#endif
+ 
+ 
+ void PNS_KICAD_IFACE_BASE::RemoveItem( PNS::ITEM* aItem )
+@@ -2593,6 +2614,7 @@ void PNS_KICAD_IFACE_BASE::RemoveItem( PNS::ITEM* aItem )
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ void PNS_KICAD_IFACE::RemoveItem( PNS::ITEM* aItem )
+ {
+     BOARD_ITEM* parent = aItem->Parent();
+@@ -2614,6 +2636,7 @@ void PNS_KICAD_IFACE::RemoveItem( PNS::ITEM* aItem )
+         m_commit->Remove( parent );
+     }
+ }
++#endif
+ 
+ 
+ void PNS_KICAD_IFACE_BASE::UpdateItem( PNS::ITEM* aItem )
+@@ -2621,6 +2644,7 @@ void PNS_KICAD_IFACE_BASE::UpdateItem( PNS::ITEM* aItem )
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ void PNS_KICAD_IFACE::modifyBoardItem( PNS::ITEM* aItem )
+ {
+     BOARD_ITEM* board_item = aItem->Parent();
+@@ -2724,6 +2748,7 @@ void PNS_KICAD_IFACE::UpdateItem( PNS::ITEM* aItem )
+ {
+     modifyBoardItem( aItem );
+ }
++#endif
+ 
+ 
+ void PNS_KICAD_IFACE_BASE::AddItem( PNS::ITEM* aItem )
+@@ -2731,6 +2756,7 @@ void PNS_KICAD_IFACE_BASE::AddItem( PNS::ITEM* aItem )
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ BOARD_CONNECTED_ITEM* PNS_KICAD_IFACE::createBoardItem( PNS::ITEM* aItem )
+ {
+     BOARD_CONNECTED_ITEM* newBoardItem = nullptr;
+@@ -2992,6 +3018,7 @@ void PNS_KICAD_IFACE::UpdateNet( PNS::NET_HANDLE aNet )
+ {
+     wxLogTrace( wxT( "PNS" ), wxT( "Update-net %s" ), GetNetName( aNet ) );
+ }
++#endif
+ 
+ 
+ PNS::NET_HANDLE PNS_KICAD_IFACE_BASE::GetOrphanedNetHandle()
+@@ -3006,11 +3033,13 @@ PNS::RULE_RESOLVER* PNS_KICAD_IFACE_BASE::GetRuleResolver()
+ }
+ 
+ 
++#ifndef PNS_HEADLESS_BUILD
+ void PNS_KICAD_IFACE::SetHostTool( PCB_TOOL_BASE* aTool )
+ {
+     m_tool = aTool;
+     m_commit = std::make_unique<BOARD_COMMIT>( m_tool );
+ }
++#endif
+ 
+ 
+ PCB_LAYER_ID PNS_KICAD_IFACE_BASE::GetBoardLayerFromPNSLayer( int aLayer ) const

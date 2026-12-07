@@ -1,0 +1,9 @@
+build/
+third_party/kicad/
+.env/
+.DS_Store
+*.o
+*.a
+*.dylib
+*.so
+examples/out/
