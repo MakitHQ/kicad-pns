@@ -1,11 +1,48 @@
 # Standalone headless kicad-pns executable target (included via KICAD_PNS_SRC_DIR).
 
+set( KICAD_PNS_DRC_SRCS
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_creepage_utils.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_annular_width.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_connection_width.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_connectivity.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_copper_clearance.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_courtyard_clearance.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_creepage.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_diff_pair_coupling.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_disallow.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_edge_clearance.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_footprint_checks.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_hole_size.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_hole_to_hole.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_matched_length.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_misc.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_physical_clearance.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_silk_clearance.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_sliver_checker.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_solder_mask.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_text_dims.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_text_mirroring.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_track_angle.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_track_segment_length.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_track_width.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_via_diameter.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider_zone_connections.cpp
+)
+
+set( KICAD_PNS_PCB_ENGINE_SRCS
+    ${CMAKE_SOURCE_DIR}/pcbnew/cleanup_item.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/tracks_cleaner.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/zone_filler.cpp
+)
+
 add_executable( kicad-pns
     main.cpp
     pns_headless_iface.cpp
     pns_session.cpp
     headless_stubs.cpp
     ${CMAKE_SOURCE_DIR}/3d-viewer/3d_viewer/eda_3d_viewer_settings.cpp
+    ${KICAD_PNS_DRC_SRCS}
+    ${KICAD_PNS_PCB_ENGINE_SRCS}
 )
 
 set_target_properties( kicad-pns PROPERTIES

@@ -415,3 +415,56 @@ index 097d6853..a3054039 100644
  
  
  PCB_LAYER_ID PNS_KICAD_IFACE_BASE::GetBoardLayerFromPNSLayer( int aLayer ) const
+diff --git a/pcbnew/tracks_cleaner.cpp b/pcbnew/tracks_cleaner.cpp
+index 7f8514ea..21f6b4c5 100644
+--- a/pcbnew/tracks_cleaner.cpp
++++ b/pcbnew/tracks_cleaner.cpp
+@@ -28,7 +28,7 @@
+ #include <atomic>
+ #include <bit>
+ 
+-#include <board_commit.h>
++#include <commit.h>
+ #include <cleanup_item.h>
+ #include <connectivity/connectivity_algo.h>
+ #include <connectivity/connectivity_data.h>
+@@ -43,7 +43,7 @@
+ #include <tools/global_edit_tool.h>
+ 
+ 
+-TRACKS_CLEANER::TRACKS_CLEANER( BOARD* aPcb, BOARD_COMMIT& aCommit ) :
++TRACKS_CLEANER::TRACKS_CLEANER( BOARD* aPcb, COMMIT& aCommit ) :
+         m_brd( aPcb ),
+         m_commit( aCommit ),
+         m_dryRun( true ),
+diff --git a/pcbnew/tracks_cleaner.h b/pcbnew/tracks_cleaner.h
+index d8d8a3df..d3bb7d83 100644
+--- a/pcbnew/tracks_cleaner.h
++++ b/pcbnew/tracks_cleaner.h
+@@ -27,7 +27,7 @@
+ #include <mutex>
+ #include <board.h>
+ 
+-class BOARD_COMMIT;
++class COMMIT;
+ class CLEANUP_ITEM;
+ class REPORTER;
+ class PCB_TRACK;
+@@ -37,7 +37,7 @@ class PCB_TRACK;
+ class TRACKS_CLEANER
+ {
+ public:
+-    TRACKS_CLEANER( BOARD* aPcb, BOARD_COMMIT& aCommit );
++    TRACKS_CLEANER( BOARD* aPcb, COMMIT& aCommit );
+ 
+     /**
+      * the cleanup function.
+@@ -119,7 +119,7 @@ private:
+ 
+ private:
+     BOARD*                                      m_brd;
+-    BOARD_COMMIT&                               m_commit;       // caller owns
++    COMMIT&                                     m_commit;       // caller owns
+     bool                                        m_dryRun;
+     std::vector<std::shared_ptr<CLEANUP_ITEM>>* m_itemsList;    // caller owns
+     REPORTER*                                   m_reporter;
