@@ -22,6 +22,14 @@ for arg in "$@"; do
     esac
 done
 
+# The commit these binaries are published under. GPL-3.0 requires the matching
+# source to be public, so a tree with local changes is marked -dirty and
+# Makit's release script refuses to publish it.
+SOURCE_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD)"
+if [ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]; then
+    SOURCE_COMMIT="${SOURCE_COMMIT}-dirty"
+fi
+
 echo "=== Staging unified relocatable macOS arm64 headless KiCad bundle ==="
 mkdir -p "$DIST_DIR"
 BUNDLE_ARGS=(
@@ -60,19 +68,21 @@ Bundled third-party runtime libraries include:
 
 Target platform: macOS arm64 (Apple Silicon)
 EOF
+echo "Source: https://github.com/MakitHQ/kicad-pns commit $SOURCE_COMMIT" >> "$STAGE_DIR/legal/NOTICE.txt"
 
 echo "=== Measuring uncompressed staged bundle ==="
 du -sh "$STAGE_DIR"
 du -sh "$STAGE_DIR/Contents"/* "$STAGE_DIR/legal"
 
 echo "=== Creating .tar.xz archive & SHA-256 (xz -T$XZ_THREADS -6) ==="
-rm -f "$ARCHIVE" "$SHA_FILE"
+rm -f "$ARCHIVE" "$SHA_FILE" "$ARCHIVE.commit"
 if command -v xz >/dev/null 2>&1; then
     COPYFILE_DISABLE=1 tar -cf - -C "$DIST_DIR" "$PKG_NAME" | xz -T"$XZ_THREADS" -6 > "$ARCHIVE"
 else
     COPYFILE_DISABLE=1 tar -cJf "$ARCHIVE" -C "$DIST_DIR" "$PKG_NAME"
 fi
 (cd "$DIST_DIR" && shasum -a 256 "$(basename "$ARCHIVE")" > "$(basename "$SHA_FILE")")
+echo "$SOURCE_COMMIT" > "$ARCHIVE.commit"
 ls -lh "$ARCHIVE" "$SHA_FILE"
 cat "$SHA_FILE"
 

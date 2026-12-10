@@ -11,7 +11,10 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="$1"
-SAMPLE_SRC="${2:-/Users/c3ll256/replicator-bench-runs/community-hard-codex/runs/community-usb-pd-trigger-buck-pcb/K/1/project/manufacturing/pd-bench}"
+# The default sample is a small committed board that uses only KiCad standard
+# symbols and footprints, so the netlist sync test resolves every footprint
+# from the standard libraries archive.
+SAMPLE_SRC="${2:-$ROOT_DIR/examples/smoke-board}"
 STDLIBS_ARCHIVE="${3:-$ROOT_DIR/dist/kicad-stdlibs-10.0.4.tar.xz}"
 
 VERIFY_DIR="$(mktemp -d /tmp/kicad-headless-verify.XXXXXX)"
@@ -285,7 +288,7 @@ assert len(fps) > 0 and len(tracks) > 0 and len(drawings) > 0 and fp_gfx > 0 and
     run_iso "$KPY" "$pydir/run_check.py" "$PCB_FILE" || return 1
 
     # Exercise full real-world Makit audit_board.py script under env -i if present
-    local makit_audit="/Users/c3ll256/Repos/makit/makit/resources/pcb-scripts/audit_board.py"
+    local makit_audit="${MAKIT_AUDIT_BOARD_SCRIPT:-$ROOT_DIR/../makit/resources/pcb-scripts/audit_board.py}"
     if [ -f "$makit_audit" ]; then
         local audit_out
         audit_out="$(run_iso "$KPY" "$makit_audit" "$PCB_FILE" '{"sections":["board","components","drills","routing","boardEdgeLint","planeIntegrity","powerDetour","inductorCoupling"]}')" || return 1

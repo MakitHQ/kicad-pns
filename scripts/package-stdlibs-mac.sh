@@ -89,7 +89,7 @@ echo "  Footprint libraries: $FP_LIB_COUNT ($FP_MOD_COUNT .kicad_mod files)"
 du -sh "$STAGE_DIR" "$STAGE_DIR/symbols" "$STAGE_DIR/footprints" "$STAGE_DIR/template"
 
 mkdir -p "$DIST_DIR"
-rm -f "$ARCHIVE" "$SHA_FILE"
+rm -f "$ARCHIVE" "$SHA_FILE" "$ARCHIVE.commit"
 
 echo "=== Compressing $ARCHIVE (xz -T$XZ_THREADS -$XZ_LEVEL) ==="
 if command -v xz >/dev/null 2>&1; then
@@ -106,6 +106,13 @@ fi
 
 (cd "$DIST_DIR" && shasum -a 256 "$(basename "$ARCHIVE")" > "$(basename "$SHA_FILE")")
 
+# Lets Makit's release script tell a leftover archive from one made at the
+# commit it publishes.
+SOURCE_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD)"
+if [ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]; then
+    SOURCE_COMMIT="${SOURCE_COMMIT}-dirty"
+fi
+echo "$SOURCE_COMMIT" > "$ARCHIVE.commit"
 ls -lh "$ARCHIVE" "$SHA_FILE"
 cat "$SHA_FILE"
 echo "=== Standard libraries archive complete: $ARCHIVE ==="
