@@ -615,6 +615,10 @@ json PnsSession::handleCommand( const json& req )
             res = cmdAddTrack( req );
         else if( cmd == "add_via" )
             res = cmdAddVia( req );
+        else if( cmd == "place_footprints" )
+            res = cmdPlaceFootprints( req );
+        else if( cmd == "sync_netlist" )
+            res = cmdSyncNetlist( req );
         else if( cmd == "run_drc" )
             res = cmdRunDrc( req );
         else

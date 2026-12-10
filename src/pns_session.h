@@ -106,6 +106,11 @@ private:
     nlohmann::json cmdAddTrack( const nlohmann::json& req );
     nlohmann::json cmdAddVia( const nlohmann::json& req );
 
+    // Native KiCad authoring: footprint placement, outline update, and schematic netlist sync
+    // (implemented in pns_netlist_sync.cpp)
+    nlohmann::json cmdPlaceFootprints( const nlohmann::json& req );
+    nlohmann::json cmdSyncNetlist( const nlohmann::json& req );
+
     // In-process KiCad 10 DRC
     nlohmann::json cmdRunDrc( const nlohmann::json& req );
 

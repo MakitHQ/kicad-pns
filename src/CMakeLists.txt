@@ -43,6 +43,7 @@ add_executable( kicad-pns
     pns_pathfinder.cpp
     pns_render.cpp
     pns_agent_cmds.cpp
+    pns_netlist_sync.cpp
     headless_stubs.cpp
     ${CMAKE_SOURCE_DIR}/3d-viewer/3d_viewer/eda_3d_viewer_settings.cpp
     ${KICAD_PNS_DRC_SRCS}
@@ -105,4 +106,15 @@ if( APPLE )
     set_target_properties( kicad-pns PROPERTIES
         BUILD_RPATH "${CMAKE_BINARY_DIR}/kicad/KiCad.app/Contents/Frameworks;${CMAKE_PREFIX_PATH}/lib"
     )
+endif()
+
+if( KICAD_HEADLESS_BUNDLE )
+    add_executable( kicad-python kicad_python_main.c )
+    target_include_directories( kicad-python PRIVATE ${PYTHON_INCLUDE_DIR} )
+    target_link_libraries( kicad-python PRIVATE ${PYTHON_LIBRARIES} )
+    if( APPLE )
+        set_target_properties( kicad-python PROPERTIES
+            BUILD_RPATH "${CMAKE_PREFIX_PATH}/lib"
+        )
+    endif()
 endif()
