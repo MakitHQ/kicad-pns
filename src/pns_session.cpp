@@ -149,8 +149,24 @@ int parseDragMode( const std::string& mode )
         return PNS::DM_VIA;
     if( mode == "free_angle" )
         return PNS::DM_FREE_ANGLE;
+    if( mode == "arc" )
+        return PNS::DM_ARC;
+    if( mode == "component" )
+        return PNS::DM_COMPONENT;
 
     throw std::runtime_error( "Unknown drag_mode: " + mode );
+}
+
+PNS::PNS_OPTIMIZATION_EFFORT parseOptimizerEffort( const std::string& effort )
+{
+    if( effort == "low" || effort == "fast" )
+        return PNS::OE_LOW;
+    if( effort == "medium" || effort == "balanced" )
+        return PNS::OE_MEDIUM;
+    if( effort == "full" || effort == "high" )
+        return PNS::OE_FULL;
+
+    throw std::runtime_error( "Unknown optimizer_effort: " + effort );
 }
 
 std::string severityToString( SEVERITY sev )
@@ -398,6 +414,62 @@ void PnsSession::initRouter()
     m_settings->SetRemoveLoops( true );
     m_settings->SetShoveVias( true );
     m_settings->SetOptimizerEffort( PNS::OE_MEDIUM );
+}
+
+VIATYPE PnsSession::parseViaType( const std::string& viaType )
+{
+    if( viaType.empty() || viaType == "through" )
+        return VIATYPE::THROUGH;
+    if( viaType == "blind" || viaType == "blind_buried" )
+        return VIATYPE::BLIND;
+    if( viaType == "buried" )
+        return VIATYPE::BURIED;
+    if( viaType == "microvia" )
+        return VIATYPE::MICROVIA;
+
+    throw std::runtime_error( "Unknown via_type: " + viaType
+                              + " (expected through | blind | buried | microvia)" );
+}
+
+int PnsSession::parseDragModeValue( const std::string& dragMode )
+{
+    return parseDragMode( dragMode );
+}
+
+void PnsSession::applyRoutingSettings( const json& req )
+{
+    if( !m_settings )
+        return;
+
+    m_settings->SetFreeAngleMode( req.value( "free_angle", false ) );
+    m_settings->SetShoveVias( req.value( "shove_vias", true ) );
+    m_settings->SetRemoveLoops( req.value( "remove_loops", true ) );
+    m_settings->SetJumpOverObstacles( req.value( "jump_over_obstacles", false ) );
+    bool smooth = req.contains( "smooth_dragged_segments" )
+                          ? req.value( "smooth_dragged_segments", true )
+                          : req.value( "smooth", true );
+    m_settings->SetSmoothDraggedSegments( smooth );
+    m_settings->SetOptimizeEntireDraggedTrack( req.value( "optimize_entire_dragged_track", false ) );
+    m_settings->SetAutoPosture( req.value( "auto_posture", true ) );
+    m_settings->SetSmartPads( req.value( "smart_pads", true ) );
+    m_settings->SetAllowDRCViolations( req.value( "allow_drc_violations", false ) );
+    m_settings->SetSnapToTracks( req.value( "snap_to_tracks", true ) );
+    m_settings->SetSnapToPads( req.value( "snap_to_pads", true ) );
+
+    if( req.contains( "corner_mode" ) && req["corner_mode"].is_string() )
+        m_settings->SetCornerMode( parseCornerMode( req["corner_mode"].get<std::string>() ) );
+    else
+        m_settings->SetCornerMode( DIRECTION_45::MITERED_45 );
+
+    if( req.contains( "optimizer_effort" ) && req["optimizer_effort"].is_string() )
+        m_settings->SetOptimizerEffort( parseOptimizerEffort( req["optimizer_effort"].get<std::string>() ) );
+    else if( req.contains( "effort" ) && req["effort"].is_string() )
+        m_settings->SetOptimizerEffort( parseOptimizerEffort( req["effort"].get<std::string>() ) );
+    else
+        m_settings->SetOptimizerEffort( PNS::OE_MEDIUM );
+
+    if( m_router )
+        m_router->SetOrthoMode( req.value( "ortho_mode", false ) );
 }
 
 void PnsSession::resyncWorld()
@@ -1333,7 +1405,6 @@ json PnsSession::cmdRouteTrack( const json& req )
     PNS::PNS_MODE mode = parseRoutingMode( req.value( "mode", std::string( "walkaround" ) ) );
     bool          diffPair = req.value( "diff_pair", false );
     bool          forceFinish = req.value( "force_finish", true );
-    bool          freeAngle = req.value( "free_angle", false );
     bool          atomic = req.value( "atomic", true );
 
     VECTOR2I startPos( nmFromMm( req["start"][0].get<double>() ),
@@ -1416,12 +1487,8 @@ json PnsSession::cmdRouteTrack( const json& req )
     m_iface->ClearLastCommitIds();
 
     m_settings->SetMode( mode );
-    m_settings->SetFreeAngleMode( freeAngle );
-    m_settings->SetShoveVias( req.value( "shove_vias", true ) );
-    m_settings->SetRemoveLoops( req.value( "remove_loops", true ) );
-
-    if( req.contains( "corner_mode" ) && req["corner_mode"].is_string() )
-        m_settings->SetCornerMode( parseCornerMode( req["corner_mode"].get<std::string>() ) );
+    applyRoutingSettings( req );
+    VIATYPE viaType = parseViaType( req.value( "via_type", std::string( "through" ) ) );
 
     m_router->SetMode( diffPair ? PNS::PNS_MODE_ROUTE_DIFF_PAIR : PNS::PNS_MODE_ROUTE_SINGLE );
 
@@ -1513,7 +1580,7 @@ json PnsSession::cmdRouteTrack( const json& req )
             if( !req.contains( "via_drill_mm" ) )
                 vs.SetViaDrill( bds.GetCurrentViaDrill() );
 
-            vs.SetViaType( VIATYPE::THROUGH );
+            vs.SetViaType( viaType );
             vs.ClearLayerPairs();
             int pnsFromL = m_iface->GetPNSLayerFromBoardLayer( curLayer );
             int pnsToL = m_iface->GetPNSLayerFromBoardLayer( wp.layer );
@@ -1648,8 +1715,7 @@ json PnsSession::cmdDragTrack( const json& req )
     m_iface->ClearLastCommitIds();
 
     m_settings->SetMode( mode );
-    m_settings->SetShoveVias( req.value( "shove_vias", true ) );
-    m_settings->SetSmoothDraggedSegments( req.value( "smooth", true ) );
+    applyRoutingSettings( req );
 
     int        pnsLayer = m_iface->GetPNSLayerFromBoardLayer( layer );
     PNS::ITEM* item = pickSingleItem( *m_router, startPos, nullptr, pnsLayer, true );
@@ -1724,16 +1790,45 @@ json PnsSession::cmdTuneLength( const json& req )
             endPos = VECTOR2I( nmFromMm( req["end"][0].get<double>() ),
                                nmFromMm( req["end"][1].get<double>() ) );
     }
-    else
+    else if( req.contains( "start" ) && req["start"].is_array() && req["start"].size() == 2
+             && req.contains( "end" ) && req["end"].is_array() && req["end"].size() == 2 )
     {
-        if( !req.contains( "start" ) || !req["start"].is_array() || req["start"].size() != 2 )
-            throw std::runtime_error( "'tune_length' requires 'start': [x_mm, y_mm] or 'handle': \"S_i\"" );
-        if( !req.contains( "end" ) || !req["end"].is_array() || req["end"].size() != 2 )
-            throw std::runtime_error( "'tune_length' requires 'end': [x_mm, y_mm] or 'handle': \"S_i\"" );
         startPos = VECTOR2I( nmFromMm( req["start"][0].get<double>() ),
                              nmFromMm( req["start"][1].get<double>() ) );
         endPos = VECTOR2I( nmFromMm( req["end"][0].get<double>() ),
                            nmFromMm( req["end"][1].get<double>() ) );
+    }
+    else if( req.contains( "net" ) && req["net"].is_string() )
+    {
+        NETINFO_ITEM* netInfo = m_board->FindNet( wxString::FromUTF8( req["net"].get<std::string>() ) );
+        if( !netInfo )
+            throw std::runtime_error( "Unknown net for tune_length: '" + req["net"].get<std::string>() + "'" );
+        int        netCode = netInfo->GetNetCode();
+        bool       hasLayerFilter = req.contains( "layer" );
+        PCB_TRACK* bestSeg = nullptr;
+        double     bestLen = -1.0;
+        for( PCB_TRACK* tr : m_board->Tracks() )
+        {
+            if( tr->GetNetCode() != netCode || tr->Type() != PCB_TRACE_T )
+                continue;
+            if( hasLayerFilter && tr->GetLayer() != layer )
+                continue;
+            double len = tr->GetLength();
+            if( len > bestLen )
+            {
+                bestLen = len;
+                bestSeg = tr;
+            }
+        }
+        if( !bestSeg )
+            throw std::runtime_error( "No routed track segment found on net '" + req["net"].get<std::string>() + "' for tune_length" );
+        layer = bestSeg->GetLayer();
+        startPos = bestSeg->GetStart();
+        endPos = bestSeg->GetEnd();
+    }
+    else
+    {
+        throw std::runtime_error( "'tune_length' requires 'handle', 'net', or both 'start' and 'end'" );
     }
 
     PNS::ROUTER_MODE routerMode = PNS::PNS_MODE_TUNE_SINGLE;
@@ -1797,7 +1892,9 @@ json PnsSession::cmdTuneLength( const json& req )
 
     PNS::MEANDER_SETTINGS ms = placer->MeanderSettings();
     ms.m_overrideCustomRules = true;
-    ms.m_isTimeDomain = false;
+    bool useTimeDomain = ( req.contains( "target_delay_ps" ) && req["target_delay_ps"].is_number() )
+                         || ( req.contains( "target_skew_ps" ) && req["target_skew_ps"].is_number() );
+    ms.m_isTimeDomain = useTimeDomain;
     ms.m_keepEndpoints = req.value( "keep_endpoints", true );
 
     if( BOARD_ITEM* parent = startItem->Parent() )
@@ -1810,17 +1907,34 @@ json PnsSession::cmdTuneLength( const json& req )
 
     if( routerMode == PNS::PNS_MODE_TUNE_DIFF_PAIR_SKEW )
     {
-        double targetSkew = req.value( "target_skew_mm", 0.0 );
-        ms.SetTargetSkew( nmFromMm( targetSkew ) );
+        if( useTimeDomain )
+        {
+            double targetSkewPs = req.value( "target_skew_ps", 0.0 );
+            ms.SetTargetSkewDelay( static_cast<int>( std::llround( targetSkewPs * pcbIUScale.IU_PER_PS ) ) );
+        }
+        else
+        {
+            double targetSkew = req.value( "target_skew_mm", 0.0 );
+            ms.SetTargetSkew( nmFromMm( targetSkew ) );
+        }
     }
     else
     {
-        if( !req.contains( "target_length_mm" ) || !req["target_length_mm"].is_number() )
+        if( useTimeDomain )
         {
-            m_router->StopRouting();
-            throw std::runtime_error( "'tune_length' requires numeric 'target_length_mm'" );
+            long long int targetDelayIu = static_cast<long long int>(
+                    std::llround( req["target_delay_ps"].get<double>() * pcbIUScale.IU_PER_PS ) );
+            ms.SetTargetLengthDelay( targetDelayIu );
         }
-        ms.SetTargetLength( static_cast<long long int>( std::llround( req["target_length_mm"].get<double>() * 1e6 ) ) );
+        else
+        {
+            if( !req.contains( "target_length_mm" ) || !req["target_length_mm"].is_number() )
+            {
+                m_router->StopRouting();
+                throw std::runtime_error( "'tune_length' requires numeric 'target_length_mm' or 'target_delay_ps'" );
+            }
+            ms.SetTargetLength( static_cast<long long int>( std::llround( req["target_length_mm"].get<double>() * 1e6 ) ) );
+        }
     }
 
     if( req.contains( "min_amplitude_mm" ) )
@@ -1835,8 +1949,30 @@ json PnsSession::cmdTuneLength( const json& req )
         ms.m_cornerRadiusPercentage = req["corner_radius_pct"].get<int>();
     if( req.contains( "single_sided" ) )
         ms.m_singleSided = req["single_sided"].get<bool>();
+    if( req.contains( "meander_style" ) && req["meander_style"].is_string() )
+    {
+        std::string style = req["meander_style"].get<std::string>();
+        if( style == "round" )
+            ms.m_cornerStyle = PNS::MEANDER_STYLE_ROUND;
+        else if( style == "chamfer" )
+            ms.m_cornerStyle = PNS::MEANDER_STYLE_CHAMFER;
+        else
+            throw std::runtime_error( "Unknown meander_style: " + style + " (expected round | chamfer)" );
+    }
+    if( req.contains( "initial_side" ) && req["initial_side"].is_string() )
+    {
+        std::string side = req["initial_side"].get<std::string>();
+        if( side == "left" )
+            ms.m_initialSide = PNS::MEANDER_SIDE_LEFT;
+        else if( side == "right" )
+            ms.m_initialSide = PNS::MEANDER_SIDE_RIGHT;
+        else
+            ms.m_initialSide = PNS::MEANDER_SIDE_DEFAULT;
+    }
     if( req.contains( "tolerance_mm" ) )
         ms.m_lengthTolerance = nmFromMm( req["tolerance_mm"].get<double>() );
+    else if( req.contains( "tolerance_ps" ) && useTimeDomain )
+        ms.m_lengthTolerance = static_cast<int>( std::llround( req["tolerance_ps"].get<double>() * pcbIUScale.IU_PER_PS ) );
 
     placer->UpdateSettings( ms );
 
@@ -1845,6 +1981,7 @@ json PnsSession::cmdTuneLength( const json& req )
 
     PNS::MEANDER_PLACER_BASE::TUNING_STATUS status = placer->TuningStatus();
     long long int                           tunedLengthNm = placer->TuningLengthResult();
+    int64_t                                 tunedDelayIu = placer->TuningDelayResult();
 
     bool fixed = m_router->FixRoute( endPos, nullptr, true, false );
     m_router->CommitRouting();
@@ -1859,8 +1996,10 @@ json PnsSession::cmdTuneLength( const json& req )
         { "ok", true },
         { "success", fixed || !m_iface->LastAddedIds().empty() },
         { "mode", modeStr },
+        { "time_domain", useTimeDomain },
         { "tuning_status", tuningStatusToString( status ) },
         { "tuned_length_mm", mmFromNm( tunedLengthNm ) },
+        { "tuned_delay_ps", static_cast<double>( tunedDelayIu ) / pcbIUScale.IU_PER_PS },
         { "created_count", static_cast<int>( m_iface->LastAddedIds().size() ) },
         { "removed_count", static_cast<int>( m_iface->LastRemovedIds().size() ) },
         { "unrouted_count", static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) ) }
@@ -1875,16 +2014,42 @@ json PnsSession::cmdStartRoute( const json& req )
 {
     ensureLoaded();
 
-    if( !req.contains( "start" ) || !req["start"].is_array() || req["start"].size() != 2 )
-        throw std::runtime_error( "'start_route' requires 'start': [x_mm, y_mm]" );
-
     PCB_LAYER_ID  startLayer = req.contains( "layer" ) ? parseLayer( *m_board, req["layer"] ) : F_Cu;
-    PNS::PNS_MODE mode = parseRoutingMode( req.value( "mode", std::string( "walkaround" ) ) );
+    PNS::PNS_MODE mode = parseRoutingMode( req.value( "mode", std::string( "shove" ) ) );
     bool          diffPair = req.value( "diff_pair", false );
-    bool          freeAngle = req.value( "free_angle", false );
+    m_activeViaType = parseViaType( req.value( "via_type", std::string( "through" ) ) );
 
-    VECTOR2I startPos( nmFromMm( req["start"][0].get<double>() ),
-                       nmFromMm( req["start"][1].get<double>() ) );
+    VECTOR2I        startPos{ 0, 0 };
+    PNS::NET_HANDLE explicitNet = nullptr;
+    int             explicitNetCode = 0;
+    if( req.contains( "net" ) && req["net"].is_string() )
+    {
+        NETINFO_ITEM* net = m_board->FindNet( wxString::FromUTF8( req["net"].get<std::string>() ) );
+        if( !net )
+            throw std::runtime_error( "Unknown net: " + req["net"].get<std::string>() );
+        explicitNet = net;
+        explicitNetCode = net->GetNetCode();
+    }
+
+    if( req.contains( "start" ) && req["start"].is_array() && req["start"].size() == 2 )
+    {
+        startPos = VECTOR2I( nmFromMm( req["start"][0].get<double>() ),
+                             nmFromMm( req["start"][1].get<double>() ) );
+    }
+    else if( req.contains( "anchor" ) && req["anchor"].is_string() )
+    {
+        m_handles.syncTracksAndVias( *m_board );
+        ResolvedAnchor resolved = m_handles.resolveAnchor( *m_board, req["anchor"], explicitNetCode );
+        startPos = resolved.pos;
+        if( !req.contains( "layer" ) && !resolved.layers.empty() )
+            startLayer = resolved.layers.front();
+        if( !explicitNet && resolved.netCode > 0 )
+            explicitNet = m_board->FindNet( resolved.netCode );
+    }
+    else
+    {
+        throw std::runtime_error( "'start_route' requires 'start': [x_mm, y_mm] or 'anchor'" );
+    }
 
     if( m_router->RoutingInProgress() )
         m_router->StopRouting();
@@ -1893,23 +2058,11 @@ json PnsSession::cmdStartRoute( const json& req )
     m_iface->ClearLastCommitIds();
 
     m_settings->SetMode( mode );
-    m_settings->SetFreeAngleMode( freeAngle );
-    m_settings->SetShoveVias( req.value( "shove_vias", true ) );
-    m_settings->SetRemoveLoops( req.value( "remove_loops", true ) );
-    if( req.contains( "corner_mode" ) && req["corner_mode"].is_string() )
-        m_settings->SetCornerMode( parseCornerMode( req["corner_mode"].get<std::string>() ) );
+    applyRoutingSettings( req );
 
     m_router->SetMode( diffPair ? PNS::PNS_MODE_ROUTE_DIFF_PAIR : PNS::PNS_MODE_ROUTE_SINGLE );
 
-    int             pnsLayer = m_iface->GetPNSLayerFromBoardLayer( startLayer );
-    PNS::NET_HANDLE explicitNet = nullptr;
-    if( req.contains( "net" ) && req["net"].is_string() )
-    {
-        NETINFO_ITEM* net = m_board->FindNet( wxString::FromUTF8( req["net"].get<std::string>() ) );
-        if( !net )
-            throw std::runtime_error( "Unknown net: " + req["net"].get<std::string>() );
-        explicitNet = net;
-    }
+    int pnsLayer = m_iface->GetPNSLayerFromBoardLayer( startLayer );
 
     PNS::ITEM* startItem = pickSingleItem( *m_router, startPos, explicitNet, pnsLayer );
     VECTOR2I   startSnap = startItem ? snapToItem( startItem, startPos ) : startPos;
@@ -2058,7 +2211,10 @@ json PnsSession::cmdRouteVia( const json& req )
     else if( vs.ViaDrill() <= 0 )
         vs.SetViaDrill( bds.GetCurrentViaDrill() );
 
-    vs.SetViaType( VIATYPE::THROUGH );
+    VIATYPE viaType = req.contains( "via_type" ) && req["via_type"].is_string()
+                              ? parseViaType( req["via_type"].get<std::string>() )
+                              : m_activeViaType;
+    vs.SetViaType( viaType );
     vs.ClearLayerPairs();
     vs.AddLayerPair( m_iface->GetPNSLayerFromBoardLayer( curLayer ),
                      m_iface->GetPNSLayerFromBoardLayer( targetLayer ) );
@@ -2672,7 +2828,7 @@ json PnsSession::cmdAddVia( const json& req )
     PCB_VIA* via = new PCB_VIA( m_board.get() );
     via->SetPosition( VECTOR2I( nmFromMm( req["pos"][0].get<double>() ),
                                 nmFromMm( req["pos"][1].get<double>() ) ) );
-    via->SetViaType( VIATYPE::THROUGH );
+    via->SetViaType( parseViaType( req.value( "via_type", std::string( "through" ) ) ) );
     via->SetLayerPair( topLayer, botLayer );
     via->SetWidth( PADSTACK::ALL_LAYERS, nmFromMm( diaMm ) );
     via->SetDrill( nmFromMm( drillMm ) );

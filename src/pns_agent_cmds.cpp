@@ -578,9 +578,7 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
 
     PNS::PNS_MODE mode = parseMode( modeStr );
     m_settings->SetMode( mode );
-    m_settings->SetFreeAngleMode( false );
-    m_settings->SetShoveVias( true );
-    m_settings->SetRemoveLoops( true );
+    applyRoutingSettings( m_activeRoutingOpts );
 
     m_router->SetMode( diffPair ? PNS::PNS_MODE_ROUTE_DIFF_PAIR : PNS::PNS_MODE_ROUTE_SINGLE );
 
@@ -716,7 +714,7 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
                 vs.SetViaDrill( nmFromMm( viaDrillMm ) );
             else if( vs.ViaDrill() <= 0 )
                 vs.SetViaDrill( bds.GetCurrentViaDrill() );
-            vs.SetViaType( VIATYPE::THROUGH );
+            vs.SetViaType( m_activeViaType );
             vs.ClearLayerPairs();
             int pnsFromL = m_iface->GetPNSLayerFromBoardLayer( curLayer );
             int pnsToL = m_iface->GetPNSLayerFromBoardLayer( wp.layer );
@@ -854,7 +852,7 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
                 vs.SetViaDrill( nmFromMm( viaDrillMm ) );
             else if( vs.ViaDrill() <= 0 )
                 vs.SetViaDrill( bds.GetCurrentViaDrill() );
-            vs.SetViaType( VIATYPE::THROUGH );
+            vs.SetViaType( m_activeViaType );
             vs.ClearLayerPairs();
             int pnsFromL = m_iface->GetPNSLayerFromBoardLayer( curLayer );
             int pnsToL = m_iface->GetPNSLayerFromBoardLayer( nextLayerAfterVia );
@@ -1932,6 +1930,8 @@ json PnsSession::cmdAutoRoute( const json& req )
     double                    diffPairGapMm = req.value( "diff_pair_gap_mm", 0.0 );
     double                    viaDiaMm = req.value( "via_diameter_mm", 0.0 );
     double                    viaDrillMm = req.value( "via_drill_mm", 0.0 );
+    m_activeRoutingOpts = req;
+    m_activeViaType = parseViaType( req.value( "via_type", std::string( "through" ) ) );
     std::vector<PCB_LAYER_ID> preferLayers = req.contains( "prefer_layers" )
                                                      ? parseLayerList( *m_board, req["prefer_layers"] )
                                                      : std::vector<PCB_LAYER_ID>{};
@@ -2369,11 +2369,12 @@ json PnsSession::cmdEditLocal( const json& req )
     ensureLoaded();
 
     if( !req.contains( "action" ) || !req["action"].is_string() )
-        throw std::runtime_error( "'edit_local' requires string 'action': drag | move_via | ripup | lock | unlock" );
+        throw std::runtime_error( "'edit_local' requires string 'action': drag | drag_multi | move_via | break_segment | ripup | lock | unlock" );
 
     std::string action = req["action"].get<std::string>();
     bool        forceUnlock = req.value( "force_unlock", false );
-    bool        guardRegression = req.value( "guard_regression", action == "drag" || action == "move_via" );
+    bool        guardRegression = req.value( "guard_regression",
+                                             action == "drag" || action == "drag_multi" || action == "move_via" );
 
     m_handles.syncTracksAndVias( *m_board );
 
@@ -2432,7 +2433,9 @@ json PnsSession::cmdEditLocal( const json& req )
         VECTOR2I      targetPos( nmFromMm( req["to_mm"][0].get<double>() ),
                                  nmFromMm( req["to_mm"][1].get<double>() ) );
         PNS::PNS_MODE mode = parseMode( req.value( "mode", std::string( "shove" ) ) );
-        int           dragMode = ( action == "move_via" ) ? PNS::DM_VIA : PNS::DM_ANY;
+        int           dragMode = req.contains( "drag_mode" ) && req["drag_mode"].is_string()
+                                         ? parseDragModeValue( req["drag_mode"].get<std::string>() )
+                                         : ( action == "move_via" ? PNS::DM_VIA : PNS::DM_ANY );
 
         if( m_router->RoutingInProgress() )
             m_router->StopRouting();
@@ -2441,8 +2444,7 @@ json PnsSession::cmdEditLocal( const json& req )
         m_iface->ClearLastCommitIds();
 
         m_settings->SetMode( mode );
-        m_settings->SetShoveVias( true );
-        m_settings->SetSmoothDraggedSegments( true );
+        applyRoutingSettings( req );
 
         int        pnsLayer = m_iface->GetPNSLayerFromBoardLayer( layer );
         PNS::ITEM* item = pickItemForPns( *m_router, startPos, nullptr, pnsLayer, true );
@@ -2498,6 +2500,229 @@ json PnsSession::cmdEditLocal( const json& req )
             { "drc_errors_before", drcErrorsBefore },
             { "drc_errors_after", drcErrorsAfter },
             { "drc_errors_delta", drcErrorsAfter - drcErrorsBefore }
+        };
+    }
+
+    if( action == "drag_multi" )
+    {
+        if( !req.contains( "to_mm" ) || !req["to_mm"].is_array() || req["to_mm"].size() != 2 )
+            throw std::runtime_error( "'drag_multi' requires 'to_mm': [x_mm, y_mm]" );
+
+        bool hasRefs = req.contains( "refs" ) && req["refs"].is_array() && !req["refs"].empty();
+        bool hasHandles = req.contains( "handles" ) && req["handles"].is_array() && !req["handles"].empty();
+        if( !hasRefs && !hasHandles )
+            throw std::runtime_error( "'drag_multi' requires 'refs' (footprint references) or 'handles' (segment/arc handles)" );
+
+        if( m_router->RoutingInProgress() )
+            m_router->StopRouting();
+        m_interactiveRouting = false;
+        resyncWorld();
+        m_iface->ClearLastCommitIds();
+
+        PNS::PNS_MODE mode = parseMode( req.value( "mode", std::string( "shove" ) ) );
+        m_settings->SetMode( mode );
+        applyRoutingSettings( req );
+
+        PNS::NODE* world = m_router->GetWorld();
+        PNS::ITEM_SET itemSet;
+        std::vector<FOOTPRINT*> movedFootprints;
+        std::vector<VECTOR2I> origFootprintPositions;
+        VECTOR2I startPos{ 0, 0 };
+        bool hasStartPos = false;
+        int dragMode = PNS::DM_ANY;
+
+        if( hasRefs )
+        {
+            dragMode = PNS::DM_COMPONENT;
+            for( const json& r : req["refs"] )
+            {
+                if( !r.is_string() )
+                    continue;
+                FOOTPRINT* fp = m_board->FindFootprintByReference( wxString::FromUTF8( r.get<std::string>() ) );
+                if( !fp )
+                    throw std::runtime_error( "Footprint not found for ref: '" + r.get<std::string>() + "'" );
+                if( fp->IsLocked() && !forceUnlock )
+                {
+                    return json{
+                        { "ok", true }, { "success", false }, { "error_code", "LOCKED_ITEMS" },
+                        { "locked_handles", { r.get<std::string>() } },
+                        { "message", "Footprint " + r.get<std::string>() + " is locked. Pass force_unlock=true to move it." }
+                    };
+                }
+                if( !hasStartPos )
+                {
+                    startPos = fp->GetPosition();
+                    hasStartPos = true;
+                }
+                movedFootprints.push_back( fp );
+                origFootprintPositions.push_back( fp->GetPosition() );
+                for( PAD* pad : fp->Pads() )
+                {
+                    if( PNS::ITEM* pnsPad = world->FindItemByParent( pad ) )
+                        itemSet.Add( pnsPad );
+                }
+            }
+        }
+        else
+        {
+            dragMode = req.contains( "drag_mode" ) && req["drag_mode"].is_string()
+                               ? parseDragModeValue( req["drag_mode"].get<std::string>() )
+                               : PNS::DM_SEGMENT;
+            for( const json& h : req["handles"] )
+            {
+                if( !h.is_string() )
+                    continue;
+                PCB_TRACK* tr = m_handles.findTrackOrViaByHandle( *m_board, h.get<std::string>() );
+                if( !tr )
+                    throw std::runtime_error( "Item not found for handle: '" + h.get<std::string>() + "'" );
+                if( tr->IsLocked() && !forceUnlock )
+                {
+                    return json{
+                        { "ok", true }, { "success", false }, { "error_code", "LOCKED_ITEMS" },
+                        { "locked_handles", { h.get<std::string>() } },
+                        { "message", "Item " + h.get<std::string>() + " is locked. Pass force_unlock=true to drag it." }
+                    };
+                }
+                if( tr->IsLocked() && forceUnlock )
+                    tr->SetLocked( false );
+                if( !hasStartPos )
+                {
+                    startPos = tr->Type() == PCB_VIA_T ? tr->GetPosition() : ( tr->GetStart() + tr->GetEnd() ) / 2;
+                    hasStartPos = true;
+                }
+                if( PNS::ITEM* pnsItem = world->FindItemByParent( tr ) )
+                    itemSet.Add( pnsItem );
+            }
+        }
+
+        if( req.contains( "pos_mm" ) && req["pos_mm"].is_array() && req["pos_mm"].size() == 2 )
+            startPos = VECTOR2I( nmFromMm( req["pos_mm"][0].get<double>() ),
+                                 nmFromMm( req["pos_mm"][1].get<double>() ) );
+
+        if( itemSet.Empty() )
+            return json{ { "ok", true }, { "success", false }, { "message", "No draggable PNS items matched refs/handles" } };
+
+        VECTOR2I targetPos( nmFromMm( req["to_mm"][0].get<double>() ),
+                            nmFromMm( req["to_mm"][1].get<double>() ) );
+        VECTOR2I delta = targetPos - startPos;
+
+        if( !m_router->StartDragging( startPos, itemSet, dragMode ) )
+        {
+            std::string reason = m_router->FailureReason().ToStdString();
+            m_router->StopRouting();
+            return json{ { "ok", true }, { "success", false },
+                         { "message", reason.empty() ? "StartDragging (multi/component) failed" : reason } };
+        }
+
+        for( const VECTOR2I& q : stepPoints( startPos, targetPos ) )
+            m_router->Move( q, nullptr );
+
+        bool fixed = m_router->FixRoute( targetPos, nullptr, true, false );
+        if( fixed )
+        {
+            m_router->CommitRouting();
+            for( FOOTPRINT* fp : movedFootprints )
+                fp->Move( delta );
+        }
+        if( m_router->RoutingInProgress() )
+            m_router->StopRouting();
+
+        m_board->BuildConnectivity();
+        resyncWorld();
+        m_handles.syncTracksAndVias( *m_board );
+        m_handles.refreshOpens( *m_board );
+
+        int unroutedAfter = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+        int drcErrorsAfter = guardRegression ? runDrcInternal( false, false, true ).errorCount : drcErrorsBefore;
+
+        if( !fixed || ( guardRegression && ( unroutedAfter > unroutedBefore || drcErrorsAfter > drcErrorsBefore ) ) )
+        {
+            for( size_t idx = 0; idx < movedFootprints.size(); ++idx )
+                movedFootprints[idx]->SetPosition( origFootprintPositions[idx] );
+            restoreTrackSnapshot( beforeSnap );
+            return json{
+                { "ok", true },
+                { "success", false },
+                { "rolled_back", true },
+                { "message", !fixed ? "PNS multi/component drag could not reach target position cleanly"
+                                    : "Regression guard rolled back multi/component drag (DRC or unrouted worsened)" },
+                { "unrouted_before", unroutedBefore },
+                { "drc_errors_before", drcErrorsBefore }
+            };
+        }
+
+        return json{
+            { "ok", true },
+            { "success", true },
+            { "action", action },
+            { "item_count", static_cast<int>( itemSet.Size() ) },
+            { "moved_footprints", static_cast<int>( movedFootprints.size() ) },
+            { "unrouted_before", unroutedBefore },
+            { "unrouted_after", unroutedAfter },
+            { "unrouted_delta", unroutedAfter - unroutedBefore },
+            { "drc_errors_before", drcErrorsBefore },
+            { "drc_errors_after", drcErrorsAfter },
+            { "drc_errors_delta", drcErrorsAfter - drcErrorsBefore }
+        };
+    }
+
+    if( action == "break_segment" )
+    {
+        if( !req.contains( "to_mm" ) || !req["to_mm"].is_array() || req["to_mm"].size() != 2 )
+            throw std::runtime_error( "'break_segment' requires 'to_mm': [x_mm, y_mm] as the break point" );
+
+        VECTOR2I breakPos( nmFromMm( req["to_mm"][0].get<double>() ),
+                           nmFromMm( req["to_mm"][1].get<double>() ) );
+
+        if( m_router->RoutingInProgress() )
+            m_router->StopRouting();
+        m_interactiveRouting = false;
+        resyncWorld();
+        m_iface->ClearLastCommitIds();
+
+        PNS::ITEM* pnsItem = nullptr;
+        if( req.contains( "handle" ) && req["handle"].is_string() )
+        {
+            std::string h = req["handle"].get<std::string>();
+            PCB_TRACK*  tr = m_handles.findTrackOrViaByHandle( *m_board, h );
+            if( !tr || tr->Type() == PCB_VIA_T )
+                throw std::runtime_error( "Track segment or arc not found for handle: '" + h + "'" );
+            if( tr->IsLocked() && !forceUnlock )
+            {
+                return json{
+                    { "ok", true }, { "success", false }, { "error_code", "LOCKED_ITEMS" },
+                    { "locked_handles", { h } },
+                    { "message", "Item " + h + " is locked. Unlock it or pass force_unlock=true." }
+                };
+            }
+            if( tr->IsLocked() && forceUnlock )
+                tr->SetLocked( false );
+            pnsItem = m_router->GetWorld()->FindItemByParent( tr );
+        }
+        else
+        {
+            PCB_LAYER_ID layer = req.contains( "layer" ) ? parseLayerId( *m_board, req["layer"] ) : F_Cu;
+            int          pnsLayer = m_iface->GetPNSLayerFromBoardLayer( layer );
+            pnsItem = pickItemForPns( *m_router, breakPos, nullptr, pnsLayer, true );
+        }
+
+        if( !pnsItem || !pnsItem->OfKind( PNS::ITEM::SEGMENT_T | PNS::ITEM::ARC_T ) )
+            return json{ { "ok", true }, { "success", false }, { "message", "No segment or arc found to break" } };
+
+        size_t tracksBefore = m_board->Tracks().size();
+        m_router->BreakSegmentOrArc( pnsItem, breakPos );
+        m_board->BuildConnectivity();
+        resyncWorld();
+        m_handles.syncTracksAndVias( *m_board );
+
+        bool broke = m_board->Tracks().size() > tracksBefore || !m_iface->LastAddedIds().empty();
+        return json{
+            { "ok", true },
+            { "success", broke },
+            { "action", action },
+            { "created_count", static_cast<int>( m_iface->LastAddedIds().size() ) },
+            { "track_count", static_cast<int>( m_board->Tracks().size() ) },
+            { "unrouted_count", static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) ) }
         };
     }
 

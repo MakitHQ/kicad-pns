@@ -10,6 +10,8 @@
 #include "pns_handles.h"
 #include "pns_pathfinder.h"
 
+#include <pcb_track_types.h>
+
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -129,6 +131,9 @@ private:
     void           initRouter();
     void           resyncWorld();
     void           reinitDrcEngine( const std::string& rulesPath );
+    void           applyRoutingSettings( const nlohmann::json& req );
+    static VIATYPE parseViaType( const std::string& viaType );
+    static int     parseDragModeValue( const std::string& dragMode );
     nlohmann::json serializeWipState() const;
     nlohmann::json serializeDesignRules() const;
 
@@ -172,6 +177,9 @@ private:
 
     bool m_interactiveRouting = false;
     bool m_zonesStale = false;
+
+    VIATYPE        m_activeViaType = VIATYPE::THROUGH;
+    nlohmann::json m_activeRoutingOpts = nlohmann::json::object();
 
     int64_t                                      m_nextCheckpointId = 1;
     std::unordered_map<int64_t, Checkpoint>      m_checkpoints;
