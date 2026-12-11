@@ -771,7 +771,9 @@ PathfinderResult PnsPathfinder::analyzeAndFindPath( BOARD& board, PNS::ROUTER&, 
 
         for( PAD* pad : fp->Pads() )
         {
-            bool sameNet = ( targetNet > 0 && pad->GetNetCode() == targetNet );
+            int  padNet = pad->GetNetCode();
+            bool sameNet = ( targetNet > 0 && padNet == targetNet )
+                           || ( opts.partnerNetCode > 0 && padNet == opts.partnerNetCode );
             if( sameNet )
                 continue;
 
@@ -809,7 +811,9 @@ PathfinderResult PnsPathfinder::analyzeAndFindPath( BOARD& board, PNS::ROUTER&, 
     // 8. Mark other-net tracks, arcs, and vias (locked => hard; unlocked => soft)
     for( PCB_TRACK* tr : board.Tracks() )
     {
-        if( targetNet > 0 && tr->GetNetCode() == targetNet )
+        int trNet = tr->GetNetCode();
+        if( ( targetNet > 0 && trNet == targetNet )
+            || ( opts.partnerNetCode > 0 && trNet == opts.partnerNetCode ) )
             continue;
 
         BOX2I tb = tr->GetBoundingBox();
@@ -1180,6 +1184,149 @@ std::vector<ViaSpot> PnsPathfinder::findViaSpots( BOARD& board, PNS::ROUTER& rou
 
         PNS::VIA testVia( c.pos, layerRange, viaDiaNm, viaDrillNm, netHandle, VIATYPE::THROUGH );
         if( !world->CheckColliding( &testVia ).has_value() )
+        {
+            out.push_back( { c.pos, mmFromNm( static_cast<int64_t>( std::llround( std::sqrt( c.distSq ) ) ) ) } );
+        }
+    }
+
+    return out;
+}
+
+std::vector<ViaSpot> PnsPathfinder::findDiffPairViaSpots( BOARD& board, PNS::ROUTER& router,
+                                                          PNS_HEADLESS_IFACE& iface,
+                                                          const VECTOR2I& centerPos,
+                                                          int pNetCode, int nNetCode,
+                                                          int viaDiaNm, int viaDrillNm, int viaGapNm,
+                                                          double maxRadiusMm, int topK )
+{
+    std::vector<ViaSpot> out;
+    PNS::NODE*           world = router.GetWorld();
+    if( !world || topK <= 0 )
+        return out;
+
+    const BOARD_DESIGN_SETTINGS& bds = board.GetDesignSettings();
+    NETINFO_ITEM*                pNi = pNetCode > 0 ? board.FindNet( pNetCode ) : nullptr;
+    const NETCLASS*              nc = pNi ? pNi->GetNetClass() : nullptr;
+    if( viaDiaNm <= 0 )
+        viaDiaNm = nc ? nc->GetViaDiameter() : bds.GetCurrentViaSize();
+    if( viaDiaNm <= 0 )
+        viaDiaNm = nmFromMm( 0.60 );
+    if( viaDrillNm <= 0 )
+        viaDrillNm = nc ? nc->GetViaDrill() : bds.GetCurrentViaDrill();
+    if( viaDrillNm <= 0 )
+        viaDrillNm = nmFromMm( 0.30 );
+    if( viaGapNm <= 0 )
+        viaGapNm = nc ? nc->GetDiffPairGap() : bds.m_MinClearance;
+    if( viaGapNm <= 0 )
+        viaGapNm = nmFromMm( 0.15 );
+
+    int             edgeClear = std::max( bds.m_CopperEdgeClearance, nmFromMm( 0.20 ) );
+    PNS::NET_HANDLE pHandle = pNetCode > 0 ? board.FindNet( pNetCode ) : nullptr;
+    PNS::NET_HANDLE nHandle = nNetCode > 0 ? board.FindNet( nNetCode ) : nullptr;
+
+    int pnsTop = iface.GetPNSLayerFromBoardLayer( F_Cu );
+    int pnsBot = iface.GetPNSLayerFromBoardLayer( B_Cu );
+    if( pnsTop > pnsBot )
+        std::swap( pnsTop, pnsBot );
+    PNS_LAYER_RANGE layerRange( pnsTop, pnsBot );
+
+    SHAPE_POLY_SET boardOutline;
+    bool           hasOutline = board.GetBoardPolygonOutlines( boardOutline, false )
+                      && boardOutline.OutlineCount() > 0;
+
+    int minPairPitchNm = std::max( viaDiaNm + viaGapNm, viaDrillNm + std::max( bds.m_HoleToHoleMin, nmFromMm( 0.20 ) ) );
+    int halfPitchNm = ( minPairPitchNm + 1 ) / 2;
+    int diagHalfNm = static_cast<int>( std::llround( halfPitchNm * 0.70710678 ) );
+    const VECTOR2I offsets[4] = {
+        { halfPitchNm, 0 },
+        { 0, halfPitchNm },
+        { diagHalfNm, diagHalfNm },
+        { diagHalfNm, -diagHalfNm }
+    };
+
+    const double stepMm = std::clamp( mmFromNm( viaDiaNm ) * 0.50, 0.20, 0.50 );
+    const int    steps = std::max( 2, static_cast<int>( std::ceil( maxRadiusMm / stepMm ) ) );
+    const int    stepNm = nmFromMm( stepMm );
+    const double maxRadSq = static_cast<double>( nmFromMm( maxRadiusMm ) )
+                            * static_cast<double>( nmFromMm( maxRadiusMm ) );
+
+    struct Cand
+    {
+        VECTOR2I pos;
+        double   distSq;
+    };
+    std::vector<Cand> cands;
+    cands.reserve( ( 2 * steps + 1 ) * ( 2 * steps + 1 ) );
+
+    for( int dy = -steps; dy <= steps; ++dy )
+    {
+        for( int dx = -steps; dx <= steps; ++dx )
+        {
+            VECTOR2I p( centerPos.x + dx * stepNm, centerPos.y + dy * stepNm );
+            double   ddx = p.x - centerPos.x;
+            double   ddy = p.y - centerPos.y;
+            double   dSq = ddx * ddx + ddy * ddy;
+            if( dSq <= maxRadSq )
+                cands.push_back( { p, dSq } );
+        }
+    }
+
+    std::sort( cands.begin(), cands.end(),
+               []( const Cand& a, const Cand& b ) { return a.distSq < b.distSq; } );
+
+    int    edgeMargin = edgeClear + viaDiaNm / 2;
+    int    minSpacingNm = minPairPitchNm + std::max( bds.m_MinClearance, nmFromMm( 0.20 ) );
+    double minSpacingSq = static_cast<double>( minSpacingNm ) * static_cast<double>( minSpacingNm );
+
+    auto pointInsideOutline = [&]( const VECTOR2I& pt ) -> bool {
+        if( !hasOutline )
+            return true;
+        return boardOutline.Contains( pt )
+               && boardOutline.Contains( VECTOR2I( pt.x + edgeMargin, pt.y ) )
+               && boardOutline.Contains( VECTOR2I( pt.x - edgeMargin, pt.y ) )
+               && boardOutline.Contains( VECTOR2I( pt.x, pt.y + edgeMargin ) )
+               && boardOutline.Contains( VECTOR2I( pt.x, pt.y - edgeMargin ) );
+    };
+
+    for( const Cand& c : cands )
+    {
+        if( static_cast<int>( out.size() ) >= topK )
+            break;
+
+        bool tooClose = false;
+        for( const ViaSpot& prev : out )
+        {
+            double dx = prev.pos.x - c.pos.x;
+            double dy = prev.pos.y - c.pos.y;
+            if( dx * dx + dy * dy < minSpacingSq )
+            {
+                tooClose = true;
+                break;
+            }
+        }
+        if( tooClose )
+            continue;
+
+        bool pairFits = false;
+        for( const VECTOR2I& off : offsets )
+        {
+            VECTOR2I pPos = c.pos + off;
+            VECTOR2I nPos = c.pos - off;
+            if( !pointInsideOutline( pPos ) || !pointInsideOutline( nPos ) )
+                continue;
+            if( world->QueryEdgeExclusions( pPos ) || world->QueryEdgeExclusions( nPos ) )
+                continue;
+            PNS::VIA viaP( pPos, layerRange, viaDiaNm, viaDrillNm, pHandle, VIATYPE::THROUGH );
+            if( world->CheckColliding( &viaP ).has_value() )
+                continue;
+            PNS::VIA viaN( nPos, layerRange, viaDiaNm, viaDrillNm, nHandle, VIATYPE::THROUGH );
+            if( world->CheckColliding( &viaN ).has_value() )
+                continue;
+            pairFits = true;
+            break;
+        }
+
+        if( pairFits )
         {
             out.push_back( { c.pos, mmFromNm( static_cast<int64_t>( std::llround( std::sqrt( c.distSq ) ) ) ) } );
         }

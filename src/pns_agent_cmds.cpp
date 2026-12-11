@@ -133,12 +133,13 @@ std::string sevToString( SEVERITY sev )
 }
 
 PNS::ITEM* pickItemForPns( PNS::ROUTER& router, const VECTOR2I& pos, PNS::NET_HANDLE preferredNet,
-                           int pnsLayer, bool preferTrackOrVia = false )
+                           int pnsLayer, bool preferTrackOrVia = false, int slopNm = 0 )
 {
-    const int     slop = nmFromMm( 0.15 );
+    const int     slop = slopNm > 0 ? slopNm : nmFromMm( 0.15 );
     PNS::ITEM_SET items = router.QueryHoverItems( pos, slop );
     PNS::ITEM*    best = nullptr;
     int           bestScore = -1;
+    double        bestDistSq = 1e30;
 
     for( PNS::ITEM* item : items.Items() )
     {
@@ -172,9 +173,15 @@ PNS::ITEM* pickItemForPns( PNS::ROUTER& router, const VECTOR2I& pos, PNS::NET_HA
         if( preferredNet && item->Net() == preferredNet )
             score += 20;
 
-        if( score > bestScore )
+        VECTOR2I anchorPos = item->Anchor( 0 );
+        double   dx = static_cast<double>( anchorPos.x - pos.x );
+        double   dy = static_cast<double>( anchorPos.y - pos.y );
+        double   distSq = dx * dx + dy * dy;
+
+        if( score > bestScore || ( score == bestScore && distSq < bestDistSq ) )
         {
             bestScore = score;
+            bestDistSq = distSq;
             best = item;
         }
     }
@@ -586,6 +593,13 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
     PNS::NET_HANDLE explicitNet = netCode > 0 ? m_board->FindNet( netCode ) : nullptr;
     PNS::ITEM*      startItem = pickItemForPns( *m_router, startPos, explicitNet, pnsStartLayer );
     VECTOR2I        startSnap = startItem ? snapPosToPnsItem( startItem, startPos ) : startPos;
+    int             partnerNetCode = 0;
+    if( diffPair && m_iface && m_iface->GetRuleResolver() )
+    {
+        PNS::NET_HANDLE refNet = startItem && startItem->Net() ? startItem->Net() : explicitNet;
+        if( PNS::NET_HANDLE coupled = m_iface->GetRuleResolver()->DpCoupledNet( refNet ) )
+            partnerNetCode = m_iface->GetNetCode( coupled );
+    }
 
     PNS::SIZES_SETTINGS    sizes( m_router->Sizes() );
     BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
@@ -670,7 +684,8 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
             resyncWorld();
 
             int        pnsNewL = m_iface->GetPNSLayerFromBoardLayer( newLayer );
-            PNS::ITEM* viaItem = pickItemForPns( *m_router, vpos, explicitNet, pnsNewL, true );
+            int        viaSlop = diffPair ? nmFromMm( 2.0 ) : nmFromMm( 0.25 );
+            PNS::ITEM* viaItem = pickItemForPns( *m_router, vpos, explicitNet, pnsNewL, true, viaSlop );
             VECTOR2I   vSnap = viaItem ? snapPosToPnsItem( viaItem, vpos ) : vpos;
 
             PNS::SIZES_SETTINGS rs( m_router->Sizes() );
@@ -679,12 +694,21 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
             if( widthMm > 0.0 )
             {
                 if( diffPair )
+                {
                     rs.SetDiffPairWidth( nmFromMm( widthMm ) );
+                    rs.SetDiffPairWidthSource( wxS( "kicad-pns" ) );
+                }
                 else
                 {
                     rs.SetTrackWidth( nmFromMm( widthMm ) );
                     rs.SetTrackWidthIsExplicit( true );
                 }
+            }
+            if( diffPair && diffPairGapMm > 0.0 )
+            {
+                rs.SetDiffPairGap( nmFromMm( diffPairGapMm ) );
+                rs.SetDiffPairGapSource( wxS( "kicad-pns" ) );
+                rs.SetDiffPairViaGapSameAsTraceGap( true );
             }
             if( viaDiaMm > 0.0 )
                 rs.SetViaDiameter( nmFromMm( viaDiaMm ) );
@@ -758,18 +782,25 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
             {
                 if( m_router->IsPlacingVia() )
                     m_router->ToggleViaPlacement();
-                auto spots = PnsPathfinder::findViaSpots( *m_board, *m_router, *m_iface, reached,
-                                                          netCode,
-                                                          viaDiaMm > 0 ? nmFromMm( viaDiaMm ) : 0,
-                                                          viaDrillMm > 0 ? nmFromMm( viaDrillMm ) : 0,
-                                                          2.0, 5 );
+                auto queryViaSpots = [&]( const VECTOR2I& center, double radiusMm, int k ) {
+                    if( diffPair && partnerNetCode > 0 )
+                    {
+                        return PnsPathfinder::findDiffPairViaSpots(
+                                *m_board, *m_router, *m_iface, center, netCode, partnerNetCode,
+                                viaDiaMm > 0 ? nmFromMm( viaDiaMm ) : 0,
+                                viaDrillMm > 0 ? nmFromMm( viaDrillMm ) : 0,
+                                diffPairGapMm > 0 ? nmFromMm( diffPairGapMm ) : 0, radiusMm, k );
+                    }
+                    return PnsPathfinder::findViaSpots( *m_board, *m_router, *m_iface, center,
+                                                        netCode,
+                                                        viaDiaMm > 0 ? nmFromMm( viaDiaMm ) : 0,
+                                                        viaDrillMm > 0 ? nmFromMm( viaDrillMm ) : 0,
+                                                        radiusMm, k );
+                };
+                auto spots = queryViaSpots( reached, diffPair ? 3.5 : 2.0, 5 );
                 if( ( wp.pos - reached ).EuclideanNorm() > nmFromMm( 0.5 ) )
                 {
-                    auto spots2 = PnsPathfinder::findViaSpots( *m_board, *m_router, *m_iface, wp.pos,
-                                                               netCode,
-                                                               viaDiaMm > 0 ? nmFromMm( viaDiaMm ) : 0,
-                                                               viaDrillMm > 0 ? nmFromMm( viaDrillMm ) : 0,
-                                                               2.0, 3 );
+                    auto spots2 = queryViaSpots( wp.pos, diffPair ? 3.5 : 2.0, 3 );
                     spots.insert( spots.end(), spots2.begin(), spots2.end() );
                 }
                 for( const ViaSpot& sp : spots )
@@ -832,9 +863,14 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
             break;
         }
 
-        PNS::ITEM* endItem = ( last && !viaAtEndOfThisLeg )
-                                     ? pickItemForPns( *m_router, wp.pos, net, m_router->GetCurrentLayer() )
-                                     : nullptr;
+        PNS::ITEM* endItem = nullptr;
+        if( last && !viaAtEndOfThisLeg )
+        {
+            endItem = pickItemForPns( *m_router, wp.pos, net, m_router->GetCurrentLayer() );
+            if( !endItem && diffPair )
+                endItem = pickItemForPns( *m_router, wp.pos, net, m_router->GetCurrentLayer(),
+                                          false, nmFromMm( 2.0 ) );
+        }
         if( endItem == startItem )
             endItem = nullptr;
 
@@ -888,11 +924,19 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
             {
                 if( m_router->IsPlacingVia() )
                     m_router->ToggleViaPlacement();
-                auto spots = PnsPathfinder::findViaSpots( *m_board, *m_router, *m_iface, endSnap,
-                                                          netCode,
-                                                          viaDiaMm > 0 ? nmFromMm( viaDiaMm ) : 0,
-                                                          viaDrillMm > 0 ? nmFromMm( viaDrillMm ) : 0,
-                                                          2.0, 4 );
+                auto spots = ( diffPair && partnerNetCode > 0 )
+                                     ? PnsPathfinder::findDiffPairViaSpots(
+                                               *m_board, *m_router, *m_iface, endSnap, netCode,
+                                               partnerNetCode,
+                                               viaDiaMm > 0 ? nmFromMm( viaDiaMm ) : 0,
+                                               viaDrillMm > 0 ? nmFromMm( viaDrillMm ) : 0,
+                                               diffPairGapMm > 0 ? nmFromMm( diffPairGapMm ) : 0,
+                                               3.5, 5 )
+                                     : PnsPathfinder::findViaSpots(
+                                               *m_board, *m_router, *m_iface, endSnap, netCode,
+                                               viaDiaMm > 0 ? nmFromMm( viaDiaMm ) : 0,
+                                               viaDrillMm > 0 ? nmFromMm( viaDrillMm ) : 0,
+                                               2.0, 4 );
                 for( const ViaSpot& sp : spots )
                 {
                     if( !m_router->Placer() || !m_router->Placer()->CurrentNode( false ) )
@@ -965,7 +1009,8 @@ PnsSession::PnsExecResult PnsSession::executePnsWaypoints( const VECTOR2I& start
 
         // Allow modest tolerance on intermediate waypoints while keeping tight guidance so
         // reversed-direction / walkaround fallbacks trigger cleanly when a channel pinches.
-        int wpTol = last ? nmFromMm( 0.08 ) : nmFromMm( 0.60 );
+        int wpTol = last ? ( diffPair ? nmFromMm( 0.50 ) : nmFromMm( 0.08 ) )
+                         : ( diffPair ? nmFromMm( 1.00 ) : nmFromMm( 0.60 ) );
         if( ( reached - endSnap ).EuclideanNorm() > wpTol )
         {
             ok = false;
@@ -1036,22 +1081,116 @@ bool PnsSession::routeSingleOpenWithFallback( const ResolvedAnchor& from, const 
                                               PathfinderResult* outPf )
 {
     int targetNet = from.netCode > 0 ? from.netCode : to.netCode;
+    int partnerNetCode = 0;
+    if( diffPair && targetNet > 0 && m_iface && m_iface->GetRuleResolver() )
+    {
+        if( NETINFO_ITEM* targetNi = m_board->FindNet( targetNet ) )
+        {
+            if( PNS::NET_HANDLE coupled = m_iface->GetRuleResolver()->DpCoupledNet( targetNi ) )
+                partnerNetCode = m_iface->GetNetCode( coupled );
+        }
+    }
+
     int opensBefore = openCountForNet( *m_board, targetNet );
+    int partnerOpensBefore = partnerNetCode > 0 ? openCountForNet( *m_board, partnerNetCode ) : 0;
     int totalUnroutedBefore = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+
+    const BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+    NETINFO_ITEM*                ni = targetNet > 0 ? m_board->FindNet( targetNet ) : nullptr;
+    const NETCLASS*              nc = ni ? ni->GetNetClass() : nullptr;
 
     PathfinderOptions pfOpts;
     pfOpts.preferLayers = preferLayers;
-    if( widthMm > 0.0 )
-        pfOpts.trackWidthNm = nmFromMm( widthMm );
-    if( diffPair && diffPairGapMm > 0.0 )
-        pfOpts.trackWidthNm = nmFromMm( ( widthMm > 0.0 ? widthMm * 2.0 : 0.40 ) + diffPairGapMm );
-    if( viaDiaMm > 0.0 )
-        pfOpts.viaDiaNm = nmFromMm( viaDiaMm );
+    pfOpts.partnerNetCode = partnerNetCode;
+    if( diffPair )
+    {
+        int wNm = widthMm > 0.0
+                          ? nmFromMm( widthMm )
+                          : ( nc && nc->GetDiffPairWidth() > 0 ? nc->GetDiffPairWidth()
+                                                               : bds.GetCurrentDiffPairWidth() );
+        int gNm = diffPairGapMm > 0.0
+                          ? nmFromMm( diffPairGapMm )
+                          : ( nc && nc->GetDiffPairGap() > 0 ? nc->GetDiffPairGap()
+                                                             : bds.GetCurrentDiffPairGap() );
+        int vDiaNm = viaDiaMm > 0.0
+                             ? nmFromMm( viaDiaMm )
+                             : ( nc && nc->GetViaDiameter() > 0 ? nc->GetViaDiameter()
+                                                                : bds.GetCurrentViaSize() );
+        if( wNm <= 0 )
+            wNm = nmFromMm( 0.20 );
+        if( gNm <= 0 )
+            gNm = nmFromMm( 0.15 );
+        if( vDiaNm <= 0 )
+            vDiaNm = nmFromMm( 0.45 );
+        pfOpts.trackWidthNm = wNm * 2 + gNm;
+        pfOpts.viaDiaNm = vDiaNm * 2 + gNm;
+    }
+    else
+    {
+        if( widthMm > 0.0 )
+            pfOpts.trackWidthNm = nmFromMm( widthMm );
+        if( viaDiaMm > 0.0 )
+            pfOpts.viaDiaNm = nmFromMm( viaDiaMm );
+    }
     if( viaDrillMm > 0.0 )
         pfOpts.viaDrillNm = nmFromMm( viaDrillMm );
 
+    // For diff pairs, plan the A* corridor between the P/N pad midpoints so the
+    // channel clears both pads and both traces cleanly.
+    ResolvedAnchor pfFrom = from;
+    ResolvedAnchor pfTo = to;
+    if( diffPair && partnerNetCode > 0 )
+    {
+        auto findNearestPartnerPos = [&]( const VECTOR2I& refPos, VECTOR2I& outPos ) -> bool {
+            double bestDistSq = static_cast<double>( nmFromMm( 5.0 ) ) * static_cast<double>( nmFromMm( 5.0 ) );
+            bool   found = false;
+            for( FOOTPRINT* fp : m_board->Footprints() )
+            {
+                for( PAD* pad : fp->Pads() )
+                {
+                    if( pad->GetNetCode() != partnerNetCode )
+                        continue;
+                    double dx = static_cast<double>( pad->GetPosition().x - refPos.x );
+                    double dy = static_cast<double>( pad->GetPosition().y - refPos.y );
+                    double dSq = dx * dx + dy * dy;
+                    if( dSq < bestDistSq )
+                    {
+                        bestDistSq = dSq;
+                        outPos = pad->GetPosition();
+                        found = true;
+                    }
+                }
+            }
+            for( PCB_TRACK* tr : m_board->Tracks() )
+            {
+                if( tr->GetNetCode() != partnerNetCode )
+                    continue;
+                VECTOR2I pts[2] = { tr->GetStart(), tr->GetEnd() };
+                int      count = ( tr->Type() == PCB_VIA_T ) ? 1 : 2;
+                for( int k = 0; k < count; ++k )
+                {
+                    double dx = static_cast<double>( pts[k].x - refPos.x );
+                    double dy = static_cast<double>( pts[k].y - refPos.y );
+                    double dSq = dx * dx + dy * dy;
+                    if( dSq < bestDistSq )
+                    {
+                        bestDistSq = dSq;
+                        outPos = pts[k];
+                        found = true;
+                    }
+                }
+            }
+            return found;
+        };
+        VECTOR2I pStart, pEnd;
+        if( findNearestPartnerPos( from.pos, pStart ) )
+            pfFrom.pos = VECTOR2I( ( from.pos.x + pStart.x ) / 2, ( from.pos.y + pStart.y ) / 2 );
+        if( findNearestPartnerPos( to.pos, pEnd ) )
+            pfTo.pos = VECTOR2I( ( to.pos.x + pEnd.x ) / 2, ( to.pos.y + pEnd.y ) / 2 );
+    }
+
     PathfinderResult pf = PnsPathfinder::analyzeAndFindPath( *m_board, *m_router, *m_iface,
-                                                             m_handles, from, to, pfOpts );
+                                                             m_handles, pfFrom, pfTo, pfOpts );
     if( outPf )
         *outPf = pf;
 
@@ -1060,6 +1199,12 @@ bool PnsSession::routeSingleOpenWithFallback( const ResolvedAnchor& from, const 
     auto checkImproved = [&]() -> bool {
         int opensNow = openCountForNet( *m_board, targetNet );
         int totalNow = static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+        if( diffPair && partnerNetCode > 0 )
+        {
+            int partnerOpensNow = openCountForNet( *m_board, partnerNetCode );
+            return ( opensNow < opensBefore ) && ( partnerOpensNow < partnerOpensBefore )
+                   && ( totalNow <= totalUnroutedBefore );
+        }
         return ( opensNow < opensBefore ) && ( totalNow <= totalUnroutedBefore );
     };
 
@@ -1097,6 +1242,9 @@ bool PnsSession::routeSingleOpenWithFallback( const ResolvedAnchor& from, const 
         if( chain.size() < 2 )
             return false;
         std::vector<RouteWaypoint> seq = chain;
+        // Anchor exact start/end pads for PNS while preserving pair-midpoint interior waypoints
+        seq.front().pos = from.pos;
+        seq.back().pos = to.pos;
         if( reverse )
             std::reverse( seq.begin(), seq.end() );
 
@@ -1322,7 +1470,7 @@ json PnsSession::cmdTriage( const json& req )
         {
             if( visitedPair.count( nn ) )
                 continue;
-            std::string partner = HandleRegistry::findCoupledDiffPairNet( *m_board, nn );
+            std::string partner = m_handles.findCoupledDiffPairNet( *m_board, nn );
             if( partner.empty() )
                 continue;
             visitedPair.insert( nn );
@@ -1798,7 +1946,7 @@ json PnsSession::cmdInspect( const json& req )
         }
 
         // Check coupled diff pair partner
-        std::string partner = HandleRegistry::findCoupledDiffPairNet( *m_board, netName );
+        std::string partner = m_handles.findCoupledDiffPairNet( *m_board, netName );
         json        dpInfo = nullptr;
         if( !partner.empty() )
         {
@@ -1921,7 +2069,23 @@ json PnsSession::cmdAutoRoute( const json& req )
         m_handles.refreshOpens( *m_board );
 
     std::string               modeStr = req.value( "mode", std::string( "shove" ) );
-    bool                      diffPair = req.value( "diff_pair", false );
+    std::string               tempPNet, tempNNet;
+    bool                      hasTempPair = extractTempDiffPair( req, tempPNet, tempNNet );
+    bool                      diffPair = ( req.contains( "diff_pair" ) && req["diff_pair"].is_boolean() )
+                                                 ? req["diff_pair"].get<bool>()
+                                                 : hasTempPair;
+    struct ScopedTempPairGuard
+    {
+        PNS_HEADLESS_IFACE* iface;
+        bool                active;
+        ~ScopedTempPairGuard()
+        {
+            if( active && iface )
+                iface->ClearTempDiffPair();
+        }
+    } tempPairGuard{ m_iface.get(), hasTempPair };
+    if( hasTempPair && m_iface )
+        m_iface->SetTempDiffPair( tempPNet, tempNNet );
     bool                      guardRegression = req.value( "guard_regression", true );
     bool                      lockOnSuccess = req.value( "lock_on_success", false );
     bool                      forceUnlock = req.value( "force_unlock", false );
@@ -3011,5 +3175,633 @@ json PnsSession::cmdRenderView( const json& req )
         { "path", rr.path },
         { "width_px", rr.widthPx },
         { "height_px", rr.heightPx }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// route_diff_pair: complete coupled differential-pair routing + skew tuning
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+struct PairCopperMetrics
+{
+    int                      openP = 0;
+    int                      openN = 0;
+    double                   lengthPMm = 0.0;
+    double                   lengthNMm = 0.0;
+    int                      viasP = 0;
+    int                      viasN = 0;
+    std::vector<std::string> layersP;
+    std::vector<std::string> layersN;
+    double                   coupledMm = 0.0;
+    double                   coupledShare = 0.0;
+};
+
+struct SegInfo
+{
+    double       x1, y1, x2, y2;
+    double       len;
+    double       ux, uy;
+    PCB_LAYER_ID layer;
+};
+
+PairCopperMetrics measurePairCopper( BOARD& board, int pCode, int nCode, double maxCenterDistMm )
+{
+    PairCopperMetrics m;
+    m.openP = openCountForNet( board, pCode );
+    m.openN = openCountForNet( board, nCode );
+
+    std::set<std::string> setP, setN;
+    std::vector<SegInfo>  segsP, segsN;
+
+    for( PCB_TRACK* tr : board.Tracks() )
+    {
+        int code = tr->GetNetCode();
+        if( code != pCode && code != nCode )
+            continue;
+        bool isP = ( code == pCode );
+        if( tr->Type() == PCB_VIA_T )
+        {
+            if( isP )
+                m.viasP++;
+            else
+                m.viasN++;
+            continue;
+        }
+        double lenMm = mmFromNm( static_cast<int64_t>( std::llround( tr->GetLength() ) ) );
+        std::string lname = layerNameOf( board, tr->GetLayer() );
+        if( isP )
+        {
+            m.lengthPMm += lenMm;
+            if( !lname.empty() )
+                setP.insert( lname );
+        }
+        else
+        {
+            m.lengthNMm += lenMm;
+            if( !lname.empty() )
+                setN.insert( lname );
+        }
+
+        if( tr->Type() == PCB_TRACE_T && lenMm > 1e-4 )
+        {
+            double x1 = mmFromNm( tr->GetStart().x );
+            double y1 = mmFromNm( tr->GetStart().y );
+            double x2 = mmFromNm( tr->GetEnd().x );
+            double y2 = mmFromNm( tr->GetEnd().y );
+            double dx = x2 - x1;
+            double dy = y2 - y1;
+            double l = std::hypot( dx, dy );
+            if( l > 1e-4 )
+            {
+                SegInfo si{ x1, y1, x2, y2, l, dx / l, dy / l, tr->GetLayer() };
+                if( isP )
+                    segsP.push_back( si );
+                else
+                    segsN.push_back( si );
+            }
+        }
+    }
+
+    m.layersP.assign( setP.begin(), setP.end() );
+    m.layersN.assign( setN.begin(), setN.end() );
+
+    // Compute coupled length: merge parallel overlapping intervals on each P segment
+    // within maxCenterDistMm of a same-layer parallel N segment.
+    double totalCoupled = 0.0;
+    for( const SegInfo& sp : segsP )
+    {
+        std::vector<std::pair<double, double>> intervals;
+        for( const SegInfo& sn : segsN )
+        {
+            if( sn.layer != sp.layer )
+                continue;
+            double dot = std::abs( sp.ux * sn.ux + sp.uy * sn.uy );
+            if( dot < 0.96 )
+                continue;
+
+            // Project N endpoints onto P's local frame (along u, perp to u)
+            double dx1 = sn.x1 - sp.x1;
+            double dy1 = sn.y1 - sp.y1;
+            double dx2 = sn.x2 - sp.x1;
+            double dy2 = sn.y2 - sp.y1;
+            double perp1 = std::abs( -sp.uy * dx1 + sp.ux * dy1 );
+            double perp2 = std::abs( -sp.uy * dx2 + sp.ux * dy2 );
+            if( std::max( perp1, perp2 ) > maxCenterDistMm )
+                continue;
+
+            double t1 = sp.ux * dx1 + sp.uy * dy1;
+            double t2 = sp.ux * dx2 + sp.uy * dy2;
+            double lo = std::max( 0.0, std::min( t1, t2 ) );
+            double hi = std::min( sp.len, std::max( t1, t2 ) );
+            if( hi - lo > 1e-3 )
+                intervals.emplace_back( lo, hi );
+        }
+        if( intervals.empty() )
+            continue;
+        std::sort( intervals.begin(), intervals.end() );
+        double curLo = intervals[0].first;
+        double curHi = intervals[0].second;
+        for( size_t idx = 1; idx < intervals.size(); ++idx )
+        {
+            if( intervals[idx].first <= curHi )
+                curHi = std::max( curHi, intervals[idx].second );
+            else
+            {
+                totalCoupled += ( curHi - curLo );
+                curLo = intervals[idx].first;
+                curHi = intervals[idx].second;
+            }
+        }
+        totalCoupled += ( curHi - curLo );
+    }
+
+    m.coupledMm = totalCoupled;
+    double refLen = std::min( m.lengthPMm, m.lengthNMm );
+    m.coupledShare = refLen > 1e-4 ? std::min( 1.0, totalCoupled / refLen ) : 0.0;
+    return m;
+}
+
+} // namespace
+
+json PnsSession::cmdRouteDiffPair( const json& req )
+{
+    ensureLoaded();
+
+    std::string pNetName, nNetName;
+    if( !extractTempDiffPair( req, pNetName, nNetName ) )
+    {
+        if( req.contains( "p_net" ) && req["p_net"].is_string()
+            && req.contains( "n_net" ) && req["n_net"].is_string() )
+        {
+            pNetName = req["p_net"].get<std::string>();
+            nNetName = req["n_net"].get<std::string>();
+        }
+        else
+        {
+            throw std::runtime_error(
+                    "'route_diff_pair' requires 'diff_pair_nets': [p_net, n_net] or 'p_net'+'n_net'" );
+        }
+    }
+
+    NETINFO_ITEM* pNi = m_board->FindNet( wxString::FromUTF8( pNetName ) );
+    NETINFO_ITEM* nNi = m_board->FindNet( wxString::FromUTF8( nNetName ) );
+    if( !pNi )
+        throw std::runtime_error( "Unknown P net: '" + pNetName + "'" );
+    if( !nNi )
+        throw std::runtime_error( "Unknown N net: '" + nNetName + "'" );
+
+    int pCode = pNi->GetNetCode();
+    int nCode = nNi->GetNetCode();
+
+    struct ScopedTempPairGuard
+    {
+        PNS_HEADLESS_IFACE* iface;
+        ~ScopedTempPairGuard()
+        {
+            if( iface )
+                iface->ClearTempDiffPair();
+        }
+    } tempPairGuard{ m_iface.get() };
+    if( m_iface )
+        m_iface->SetTempDiffPair( pNetName, nNetName );
+
+    std::string modeStr = req.value( "mode", std::string( "shove" ) );
+    double      widthMm = req.value( "width_mm", 0.0 );
+    double      diffPairGapMm = req.value( "diff_pair_gap_mm", 0.0 );
+    double      viaDiaMm = req.value( "via_diameter_mm", 0.0 );
+    double      viaDrillMm = req.value( "via_drill_mm", 0.0 );
+    double      maxSkewMm = req.value( "max_skew_mm", 0.0 );
+    bool        allowSingleEndedTerminals = req.value( "allow_single_ended_terminals", true );
+    double      maxTerminalLenMm = req.value( "max_terminal_length_mm", 6.0 );
+    bool        lockOnSuccess = req.value( "lock_on_success", false );
+    bool        guardRegression = req.value( "guard_regression", true );
+    m_activeRoutingOpts = req;
+    m_activeViaType = parseViaType( req.value( "via_type", std::string( "through" ) ) );
+
+    std::vector<PCB_LAYER_ID> preferLayers = req.contains( "prefer_layers" )
+                                                     ? parseLayerList( *m_board, req["prefer_layers"] )
+                                                     : std::vector<PCB_LAYER_ID>{};
+
+    const BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+    const NETCLASS*              nc = pNi->GetNetClass();
+    double effWidthMm = widthMm > 0.0
+                                ? widthMm
+                                : mmFromNm( nc && nc->GetDiffPairWidth() > 0
+                                                    ? nc->GetDiffPairWidth()
+                                                    : bds.GetCurrentDiffPairWidth() );
+    double effGapMm = diffPairGapMm > 0.0
+                              ? diffPairGapMm
+                              : mmFromNm( nc && nc->GetDiffPairGap() > 0
+                                                  ? nc->GetDiffPairGap()
+                                                  : bds.GetCurrentDiffPairGap() );
+    if( effWidthMm <= 0.0 )
+        effWidthMm = 0.20;
+    if( effGapMm <= 0.0 )
+        effGapMm = 0.15;
+    double maxCenterDistMm = effWidthMm + effGapMm + 0.30;
+
+    TrackSnapshot beforeSnap = takeTrackSnapshot();
+    DrcRunSummary drcBefore = guardRegression ? runDrcInternal( false, false, true ) : DrcRunSummary{};
+    int           drcErrorsBefore = drcBefore.errorCount;
+
+    int                     coupledHops = 0;
+    int                     singleEndedHops = 0;
+    std::set<std::string>   triedPairedKeys;
+    std::set<std::string>   triedSingleKeys;
+    std::string             lastMessage;
+
+    auto edgeKey = []( const OpenRecord& o ) {
+        return o.netName + ":" + o.from.label + "->" + o.to.label;
+    };
+
+    const double pairProximityNm = static_cast<double>( nmFromMm( 8.0 ) );
+
+    for( int step = 0; step < 24; ++step )
+    {
+        m_board->BuildConnectivity();
+        m_handles.syncTracksAndVias( *m_board );
+        m_handles.refreshOpens( *m_board );
+
+        std::vector<OpenRecord> opensP, opensN;
+        for( const OpenRecord& o : m_handles.opens() )
+        {
+            if( o.netCode == pCode )
+                opensP.push_back( o );
+            else if( o.netCode == nCode )
+                opensN.push_back( o );
+        }
+        if( opensP.empty() && opensN.empty() )
+            break;
+
+        // Match paired hops between P and N opens whose endpoints are co-located.
+        struct PairedHop
+        {
+            OpenRecord pOpen;
+            OpenRecord nOpen;
+            double     trunkLenMm;
+            double     endpointProxNm;
+        };
+        std::vector<PairedHop> pairedHops;
+        for( const OpenRecord& po : opensP )
+        {
+            const OpenRecord* bestNo = nullptr;
+            double            bestProx = pairProximityNm * 2.0;
+            for( const OpenRecord& no : opensN )
+            {
+                double dDirect = ( po.from.pos - no.from.pos ).EuclideanNorm()
+                                 + ( po.to.pos - no.to.pos ).EuclideanNorm();
+                double dSwap = ( po.from.pos - no.to.pos ).EuclideanNorm()
+                               + ( po.to.pos - no.from.pos ).EuclideanNorm();
+                double d = std::min( dDirect, dSwap );
+                if( d < bestProx )
+                {
+                    bestProx = d;
+                    bestNo = &no;
+                }
+            }
+            if( bestNo )
+            {
+                std::string k = edgeKey( po ) + "|" + edgeKey( *bestNo );
+                if( !triedPairedKeys.count( k ) )
+                {
+                    pairedHops.push_back( { po, *bestNo,
+                                            std::max( po.distanceMm, bestNo->distanceMm ),
+                                            bestProx } );
+                }
+            }
+        }
+
+        // Longest trunk first so main coupled corridor lays down before short terminal branches.
+        std::sort( pairedHops.begin(), pairedHops.end(),
+                   []( const PairedHop& a, const PairedHop& b ) {
+                       if( std::abs( a.trunkLenMm - b.trunkLenMm ) > 0.1 )
+                           return a.trunkLenMm > b.trunkLenMm;
+                       return a.endpointProxNm < b.endpointProxNm;
+                   } );
+
+        bool madeProgress = false;
+        auto sharedLayersFor = [&]( const ResolvedAnchor& a, const ResolvedAnchor& b ) {
+            std::vector<PCB_LAYER_ID> shared;
+            for( PCB_LAYER_ID la : a.layers )
+            {
+                if( !preferLayers.empty()
+                    && std::find( preferLayers.begin(), preferLayers.end(), la ) == preferLayers.end() )
+                    continue;
+                if( std::find( b.layers.begin(), b.layers.end(), la ) != b.layers.end()
+                    && std::find( shared.begin(), shared.end(), la ) == shared.end() )
+                {
+                    shared.push_back( la );
+                }
+            }
+            return shared;
+        };
+
+        auto routeSinglePreferSameLayer = [&]( const ResolvedAnchor& fromA,
+                                               const ResolvedAnchor& toA,
+                                               PnsExecResult& resOut ) -> bool {
+            auto shared = sharedLayersFor( fromA, toA );
+            if( !shared.empty() )
+            {
+                if( routeSingleOpenWithFallback( fromA, toA, modeStr, false, shared, effWidthMm,
+                                                 0.0, viaDiaMm, viaDrillMm, resOut, nullptr ) )
+                    return true;
+            }
+            return routeSingleOpenWithFallback( fromA, toA, modeStr, false, preferLayers,
+                                                effWidthMm, 0.0, viaDiaMm, viaDrillMm, resOut,
+                                                nullptr );
+        };
+
+        if( !pairedHops.empty() )
+        {
+            const PairedHop& hop = pairedHops.front();
+            triedPairedKeys.insert( edgeKey( hop.pOpen ) + "|" + edgeKey( hop.nOpen ) );
+
+            auto          shared = sharedLayersFor( hop.pOpen.from, hop.pOpen.to );
+            PnsExecResult execRes;
+            bool          ok = false;
+            // Try planar same-layer coupled route first when both ends share a preferred layer
+            if( !shared.empty() )
+            {
+                ok = routeSingleOpenWithFallback(
+                        hop.pOpen.from, hop.pOpen.to, modeStr, true, shared, widthMm,
+                        diffPairGapMm, viaDiaMm, viaDrillMm, execRes, nullptr );
+                if( !ok )
+                {
+                    ok = routeSingleOpenWithFallback(
+                            hop.nOpen.from, hop.nOpen.to, modeStr, true, shared, widthMm,
+                            diffPairGapMm, viaDiaMm, viaDrillMm, execRes, nullptr );
+                }
+            }
+            if( !ok )
+            {
+                ok = routeSingleOpenWithFallback(
+                        hop.pOpen.from, hop.pOpen.to, modeStr, true, preferLayers, widthMm,
+                        diffPairGapMm, viaDiaMm, viaDrillMm, execRes, nullptr );
+                if( !ok )
+                {
+                    ok = routeSingleOpenWithFallback(
+                            hop.nOpen.from, hop.nOpen.to, modeStr, true, preferLayers, widthMm,
+                            diffPairGapMm, viaDiaMm, viaDrillMm, execRes, nullptr );
+                }
+            }
+
+            if( ok )
+            {
+                coupledHops++;
+                madeProgress = true;
+            }
+            else
+            {
+                lastMessage = execRes.message;
+                if( allowSingleEndedTerminals && hop.trunkLenMm <= maxTerminalLenMm )
+                {
+                    PnsExecResult seP, seN;
+                    bool          okP = routeSinglePreferSameLayer( hop.pOpen.from, hop.pOpen.to, seP );
+                    bool          okN = routeSinglePreferSameLayer( hop.nOpen.from, hop.nOpen.to, seN );
+                    if( okP )
+                        singleEndedHops++;
+                    if( okN )
+                        singleEndedHops++;
+                    if( okP || okN )
+                        madeProgress = true;
+                }
+            }
+        }
+        else if( allowSingleEndedTerminals )
+        {
+            std::vector<OpenRecord> singles;
+            singles.insert( singles.end(), opensP.begin(), opensP.end() );
+            singles.insert( singles.end(), opensN.begin(), opensN.end() );
+            std::sort( singles.begin(), singles.end(),
+                       []( const OpenRecord& a, const OpenRecord& b ) {
+                           return a.distanceMm < b.distanceMm;
+                       } );
+            for( const OpenRecord& so : singles )
+            {
+                std::string k = edgeKey( so );
+                if( triedSingleKeys.count( k ) )
+                    continue;
+                triedSingleKeys.insert( k );
+                PnsExecResult seRes;
+                if( routeSinglePreferSameLayer( so.from, so.to, seRes ) )
+                {
+                    singleEndedHops++;
+                    madeProgress = true;
+                    break;
+                }
+                lastMessage = seRes.message;
+            }
+        }
+
+        if( !madeProgress )
+            break;
+    }
+
+    m_board->BuildConnectivity();
+    m_handles.syncTracksAndVias( *m_board );
+    m_handles.refreshOpens( *m_board );
+
+    PairCopperMetrics metrics = measurePairCopper( *m_board, pCode, nCode, maxCenterDistMm );
+    bool              skewTuned = false;
+
+    // Intra-pair skew tuning when both nets are complete and over max_skew_mm
+    if( metrics.openP == 0 && metrics.openN == 0 && maxSkewMm > 0.0
+        && std::abs( metrics.lengthPMm - metrics.lengthNMm ) > maxSkewMm + 0.02 )
+    {
+        double spacingMm = std::max( 0.50, effWidthMm * 2.5 );
+        auto   tryTuneMode = [&]( const std::string& tuneMode ) {
+            for( int pass = 0; pass < 4; ++pass )
+            {
+                metrics = measurePairCopper( *m_board, pCode, nCode, maxCenterDistMm );
+                double curSkew = std::abs( metrics.lengthPMm - metrics.lengthNMm );
+                if( curSkew <= maxSkewMm + 0.02 )
+                    break;
+
+                int         shorterCode = ( metrics.lengthPMm < metrics.lengthNMm ) ? pCode : nCode;
+                double      partnerLen = std::max( metrics.lengthPMm, metrics.lengthNMm );
+                double      shorterLen = std::min( metrics.lengthPMm, metrics.lengthNMm );
+
+                m_handles.syncTracksAndVias( *m_board );
+                struct SegCand
+                {
+                    std::string handle;
+                    double      lenMm;
+                };
+                std::vector<SegCand> segs;
+                for( PCB_TRACK* tr : m_board->Tracks() )
+                {
+                    if( tr->GetNetCode() != shorterCode || tr->Type() != PCB_TRACE_T || tr->IsLocked() )
+                        continue;
+                    double l = mmFromNm( static_cast<int64_t>( std::llround( tr->GetLength() ) ) );
+                    if( l < 0.8 )
+                        continue;
+                    std::string h = m_handles.handleForItem( tr );
+                    if( !h.empty() )
+                        segs.push_back( { h, l } );
+                }
+                std::sort( segs.begin(), segs.end(),
+                           []( const SegCand& a, const SegCand& b ) { return a.lenMm > b.lenMm; } );
+                if( segs.size() > 6 )
+                    segs.resize( 6 );
+
+                bool improvedThisPass = false;
+                for( const SegCand& sc : segs )
+                {
+                    TrackSnapshot tuneSnap = takeTrackSnapshot();
+                    int           drcBeforeTune = guardRegression
+                                                          ? runDrcInternal( false, false, true ).errorCount
+                                                          : 0;
+                    json tuneReq{
+                        { "cmd", "tune_length" },
+                        { "handle", sc.handle },
+                        { "mode", tuneMode },
+                        { "diff_pair_nets", { pNetName, nNetName } },
+                        { "diff_pair_gap_mm", effGapMm },
+                        { "max_amplitude_mm", 1.5 },
+                        { "spacing_mm", spacingMm }
+                    };
+                    if( tuneMode == "diff_pair_skew" )
+                        tuneReq["target_skew_mm"] = 0.0;
+                    else
+                        tuneReq["target_length_mm"] = round3( partnerLen );
+
+                    json tuneRes;
+                    try
+                    {
+                        tuneRes = cmdTuneLength( tuneReq );
+                    }
+                    catch( ... )
+                    {
+                        restoreTrackSnapshot( tuneSnap );
+                        continue;
+                    }
+                    if( !tuneRes.value( "success", false ) )
+                    {
+                        restoreTrackSnapshot( tuneSnap );
+                        continue;
+                    }
+
+                    PairCopperMetrics afterM = measurePairCopper( *m_board, pCode, nCode, maxCenterDistMm );
+                    double            afterSkew = std::abs( afterM.lengthPMm - afterM.lengthNMm );
+                    double            afterShorter = ( shorterCode == pCode ) ? afterM.lengthPMm : afterM.lengthNMm;
+
+                    // On multipoint nets, single-mode tuning targets the clicked sub-chain; retry once on overshoot.
+                    if( tuneMode == "single" && afterM.openP == 0 && afterM.openN == 0
+                        && afterShorter > partnerLen + maxSkewMm && tuneRes.contains( "tuned_length_mm" ) )
+                    {
+                        double added = afterShorter - shorterLen;
+                        double origChain = tuneRes["tuned_length_mm"].get<double>() - added;
+                        double exactTarget = origChain + ( partnerLen - shorterLen );
+                        if( exactTarget > origChain + 0.05 )
+                        {
+                            restoreTrackSnapshot( tuneSnap );
+                            tuneReq["target_length_mm"] = round3( exactTarget );
+                            try
+                            {
+                                tuneRes = cmdTuneLength( tuneReq );
+                                afterM = measurePairCopper( *m_board, pCode, nCode, maxCenterDistMm );
+                                afterSkew = std::abs( afterM.lengthPMm - afterM.lengthNMm );
+                            }
+                            catch( ... )
+                            {
+                                restoreTrackSnapshot( tuneSnap );
+                                continue;
+                            }
+                        }
+                    }
+
+                    int drcAfterTune = guardRegression
+                                               ? runDrcInternal( false, false, true ).errorCount
+                                               : 0;
+                    if( afterM.openP == 0 && afterM.openN == 0 && afterSkew < curSkew - 0.02
+                        && drcAfterTune <= drcBeforeTune )
+                    {
+                        skewTuned = true;
+                        improvedThisPass = true;
+                        metrics = afterM;
+                        break;
+                    }
+                    restoreTrackSnapshot( tuneSnap );
+                }
+                if( !improvedThisPass )
+                    break;
+            }
+        };
+
+        tryTuneMode( "diff_pair_skew" );
+        metrics = measurePairCopper( *m_board, pCode, nCode, maxCenterDistMm );
+        if( std::abs( metrics.lengthPMm - metrics.lengthNMm ) > maxSkewMm + 0.02 )
+            tryTuneMode( "single" );
+    }
+
+    m_board->BuildConnectivity();
+    m_handles.syncTracksAndVias( *m_board );
+    m_handles.refreshOpens( *m_board );
+
+    metrics = measurePairCopper( *m_board, pCode, nCode, maxCenterDistMm );
+    DrcRunSummary drcAfter = guardRegression ? runDrcInternal( false, false, true ) : drcBefore;
+    int           drcErrorsAfter = drcAfter.errorCount;
+
+    bool        complete = ( metrics.openP == 0 && metrics.openN == 0 );
+    bool        drcOk = !guardRegression || ( drcErrorsAfter <= drcErrorsBefore );
+    bool        success = complete && drcOk;
+    std::string failReason;
+
+    if( !complete )
+    {
+        failReason = "Incomplete pair (" + pNetName + " opens=" + std::to_string( metrics.openP )
+                     + ", " + nNetName + " opens=" + std::to_string( metrics.openN ) + ")"
+                     + ( lastMessage.empty() ? "" : ( ": " + lastMessage ) );
+    }
+    else if( !drcOk )
+    {
+        failReason = "Regression guard triggered: DRC errors increased from "
+                     + std::to_string( drcErrorsBefore ) + " to " + std::to_string( drcErrorsAfter );
+    }
+
+    if( !success && guardRegression )
+    {
+        restoreTrackSnapshot( beforeSnap );
+        m_board->BuildConnectivity();
+        m_handles.syncTracksAndVias( *m_board );
+        m_handles.refreshOpens( *m_board );
+        metrics = measurePairCopper( *m_board, pCode, nCode, maxCenterDistMm );
+    }
+    else if( success && lockOnSuccess )
+    {
+        for( PCB_TRACK* tr : m_board->Tracks() )
+        {
+            if( tr->GetNetCode() == pCode || tr->GetNetCode() == nCode )
+                tr->SetLocked( true );
+        }
+        resyncWorld();
+    }
+
+    return json{
+        { "ok", true },
+        { "success", success },
+        { "p_net", pNetName },
+        { "n_net", nNetName },
+        { "open_count_p", metrics.openP },
+        { "open_count_n", metrics.openN },
+        { "length_p_mm", round3( metrics.lengthPMm ) },
+        { "length_n_mm", round3( metrics.lengthNMm ) },
+        { "skew_mm", round3( std::abs( metrics.lengthPMm - metrics.lengthNMm ) ) },
+        { "vias_p", metrics.viasP },
+        { "vias_n", metrics.viasN },
+        { "layers_p", metrics.layersP },
+        { "layers_n", metrics.layersN },
+        { "coupled_mm", round3( metrics.coupledMm ) },
+        { "coupled_share", round3( metrics.coupledShare ) },
+        { "coupled_hops", coupledHops },
+        { "single_ended_hops", singleEndedHops },
+        { "skew_tuned", skewTuned },
+        { "drc_errors_before", drcErrorsBefore },
+        { "drc_errors_after", drcErrorsAfter },
+        { "unrouted_count", static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) ) },
+        { "message", success ? "Routed differential pair" : failReason }
     };
 }

@@ -177,6 +177,7 @@ void HandleRegistry::clear()
     m_nextViaIdx = 0;
     m_uuidToHandle.clear();
     m_handleToUuid.clear();
+    m_explicitDiffPartners.clear();
     m_opens.clear();
     m_openIndex.clear();
     m_drcs.clear();
@@ -261,7 +262,42 @@ void HandleRegistry::syncTracksAndVias( BOARD& board )
     }
 }
 
-std::string HandleRegistry::findCoupledDiffPairNet( const BOARD& board, const std::string& netName )
+void HandleRegistry::setExplicitDiffPairs(
+        const std::vector<std::pair<std::string, std::string>>& pairs )
+{
+    m_explicitDiffPartners.clear();
+    for( const auto& [pNet, nNet] : pairs )
+    {
+        if( pNet.empty() || nNet.empty() || pNet == nNet )
+            continue;
+        m_explicitDiffPartners[pNet] = nNet;
+        m_explicitDiffPartners[nNet] = pNet;
+    }
+}
+
+void HandleRegistry::clearExplicitDiffPairs()
+{
+    m_explicitDiffPartners.clear();
+}
+
+std::string HandleRegistry::findCoupledDiffPairNet( const BOARD& board,
+                                                    const std::string& netName ) const
+{
+    if( netName.empty() )
+        return "";
+
+    auto it = m_explicitDiffPartners.find( netName );
+    if( it != m_explicitDiffPartners.end() )
+    {
+        if( board.FindNet( wxString::FromUTF8( it->second ) ) != nullptr )
+            return it->second;
+    }
+
+    return findCoupledDiffPairNetBySuffix( board, netName );
+}
+
+std::string HandleRegistry::findCoupledDiffPairNetBySuffix( const BOARD& board,
+                                                            const std::string& netName )
 {
     if( netName.empty() )
         return "";

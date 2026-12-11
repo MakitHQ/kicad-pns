@@ -101,14 +101,21 @@ public:
                                   int hintNetCode = 0,
                                   const VECTOR2I* towardsPos = nullptr ) const;
 
-    // Diff-pair net naming helper (detects _P/_N, +/-, _POS/_NEG, _DP/_DN etc.)
-    static std::string findCoupledDiffPairNet( const BOARD& board, const std::string& netName );
+    // Dynamic diff-pair registrations (checked before suffix fallback).
+    void setExplicitDiffPairs( const std::vector<std::pair<std::string, std::string>>& pairs );
+    void clearExplicitDiffPairs();
+
+    // Diff-pair net lookup: checks dynamic registrations first, then KiCad suffix fallback.
+    std::string        findCoupledDiffPairNet( const BOARD& board, const std::string& netName ) const;
+    static std::string findCoupledDiffPairNetBySuffix( const BOARD& board,
+                                                       const std::string& netName );
 
 private:
     int                                          m_nextTrackIdx = 0;
     int                                          m_nextViaIdx = 0;
     std::unordered_map<std::string, std::string> m_uuidToHandle;
     std::unordered_map<std::string, std::string> m_handleToUuid;
+    std::unordered_map<std::string, std::string> m_explicitDiffPartners;
 
     std::vector<OpenRecord>                      m_opens;
     std::unordered_map<std::string, size_t>      m_openIndex;

@@ -472,6 +472,134 @@ void PnsSession::applyRoutingSettings( const json& req )
         m_router->SetOrthoMode( req.value( "ortho_mode", false ) );
 }
 
+void PnsSession::applyDiffPairsFromJson( const json& arr, bool merge )
+{
+    if( !arr.is_array() )
+        throw std::runtime_error( "'diff_pairs' must be an array of [p_net, n_net] or {p, n} entries" );
+
+    std::vector<std::pair<std::string, std::string>> pairs;
+    if( merge && m_iface )
+        pairs = m_iface->ExplicitDiffPairs();
+
+    auto upsertPair = [&]( const std::string& pNet, const std::string& nNet ) {
+        if( pNet.empty() || nNet.empty() || pNet == nNet )
+            return;
+        pairs.erase(
+                std::remove_if( pairs.begin(), pairs.end(),
+                                [&]( const auto& existing ) {
+                                    return existing.first == pNet || existing.second == pNet
+                                           || existing.first == nNet || existing.second == nNet;
+                                } ),
+                pairs.end() );
+        pairs.emplace_back( pNet, nNet );
+    };
+
+    for( const json& entry : arr )
+    {
+        if( entry.is_array() && entry.size() == 2 && entry[0].is_string() && entry[1].is_string() )
+        {
+            upsertPair( entry[0].get<std::string>(), entry[1].get<std::string>() );
+        }
+        else if( entry.is_object() )
+        {
+            std::string pNet;
+            std::string nNet;
+            if( entry.contains( "p" ) && entry["p"].is_string() )
+                pNet = entry["p"].get<std::string>();
+            else if( entry.contains( "p_net" ) && entry["p_net"].is_string() )
+                pNet = entry["p_net"].get<std::string>();
+            if( entry.contains( "n" ) && entry["n"].is_string() )
+                nNet = entry["n"].get<std::string>();
+            else if( entry.contains( "n_net" ) && entry["n_net"].is_string() )
+                nNet = entry["n_net"].get<std::string>();
+            if( pNet.empty() || nNet.empty() )
+                throw std::runtime_error( "Each diff_pairs object requires 'p'/'n' (or 'p_net'/'n_net') strings" );
+            upsertPair( pNet, nNet );
+        }
+        else
+        {
+            throw std::runtime_error( "Each diff_pairs entry must be [p_net, n_net] or {p, n}" );
+        }
+    }
+
+    if( m_iface )
+        m_iface->SetExplicitDiffPairs( pairs );
+    m_handles.setExplicitDiffPairs( pairs );
+}
+
+bool PnsSession::extractTempDiffPair( const json& req, std::string& outPNet,
+                                      std::string& outNNet ) const
+{
+    const json* spec = nullptr;
+    if( req.contains( "diff_pair_nets" ) && req["diff_pair_nets"].is_array() )
+        spec = &req["diff_pair_nets"];
+    else if( req.contains( "diff_pair" ) && req["diff_pair"].is_array() )
+        spec = &req["diff_pair"];
+
+    if( !spec )
+        return false;
+
+    if( spec->size() != 2 || !( *spec )[0].is_string() || !( *spec )[1].is_string() )
+        throw std::runtime_error( "'diff_pair_nets' must be a 2-element string array [p_net, n_net]" );
+
+    outPNet = ( *spec )[0].get<std::string>();
+    outNNet = ( *spec )[1].get<std::string>();
+    if( outPNet.empty() || outNNet.empty() || outPNet == outNNet )
+        throw std::runtime_error( "'diff_pair_nets' must name two distinct non-empty nets" );
+
+    return true;
+}
+
+json PnsSession::cmdSetDiffPairs( const json& req )
+{
+    ensureLoaded();
+
+    bool merge = req.value( "merge", false );
+    if( req.contains( "diff_pairs" ) )
+        applyDiffPairsFromJson( req["diff_pairs"], merge );
+    else if( !merge )
+    {
+        if( m_iface )
+            m_iface->ClearExplicitDiffPairs();
+        m_handles.clearExplicitDiffPairs();
+    }
+
+    if( m_router && m_router->GetRuleResolver() )
+        m_router->GetRuleResolver()->ClearCaches();
+    m_handles.refreshOpens( *m_board );
+
+    json outPairs = json::array();
+    if( m_iface )
+    {
+        for( const auto& [pNet, nNet] : m_iface->ExplicitDiffPairs() )
+            outPairs.push_back( { pNet, nNet } );
+    }
+
+    return json{
+        { "ok", true },
+        { "count", static_cast<int>( outPairs.size() ) },
+        { "diff_pairs", outPairs }
+    };
+}
+
+json PnsSession::cmdGetDiffPairs( const json& )
+{
+    ensureLoaded();
+
+    json outPairs = json::array();
+    if( m_iface )
+    {
+        for( const auto& [pNet, nNet] : m_iface->ExplicitDiffPairs() )
+            outPairs.push_back( { pNet, nNet } );
+    }
+
+    return json{
+        { "ok", true },
+        { "count", static_cast<int>( outPairs.size() ) },
+        { "diff_pairs", outPairs }
+    };
+}
+
 void PnsSession::resyncWorld()
 {
     if( m_router )
@@ -625,6 +753,10 @@ json PnsSession::handleCommand( const json& req )
             res = cmdGetDesignRules( req );
         else if( cmd == "set_design_rules" )
             res = cmdSetDesignRules( req );
+        else if( cmd == "set_diff_pairs" )
+            res = cmdSetDiffPairs( req );
+        else if( cmd == "get_diff_pairs" )
+            res = cmdGetDiffPairs( req );
         else if( cmd == "checkpoint" )
             res = cmdCheckpoint( req );
         else if( cmd == "rollback" )
@@ -639,6 +771,8 @@ json PnsSession::handleCommand( const json& req )
             res = cmdInspect( req );
         else if( cmd == "auto_route" || cmd == "swap_route" )
             res = cmdAutoRoute( req );
+        else if( cmd == "route_diff_pair" )
+            res = cmdRouteDiffPair( req );
         else if( cmd == "edit_local" )
             res = cmdEditLocal( req );
         else if( cmd == "polish" )
@@ -770,6 +904,8 @@ json PnsSession::cmdLoad( const json& req )
     m_board->SynchronizeNetsAndNetClasses( false );
     initRouter();
     m_handles.clear();
+    if( req.contains( "diff_pairs" ) && req["diff_pairs"].is_array() )
+        applyDiffPairsFromJson( req["diff_pairs"], false );
     m_handles.syncTracksAndVias( *m_board );
     m_handles.refreshOpens( *m_board );
 
@@ -783,6 +919,7 @@ json PnsSession::cmdLoad( const json& req )
         { "footprint_count", static_cast<int>( m_board->Footprints().size() ) },
         { "zone_count", static_cast<int>( m_board->Zones().size() ) },
         { "track_count", static_cast<int>( m_board->Tracks().size() ) },
+        { "diff_pair_count", static_cast<int>( m_iface->ExplicitDiffPairs().size() ) },
         { "unrouted_count", static_cast<int>( m_board->GetConnectivity()->GetUnconnectedCount( false ) ) }
     };
 }
@@ -1403,9 +1540,26 @@ json PnsSession::cmdRouteTrack( const json& req )
 
     PCB_LAYER_ID  startLayer = req.contains( "layer" ) ? parseLayer( *m_board, req["layer"] ) : F_Cu;
     PNS::PNS_MODE mode = parseRoutingMode( req.value( "mode", std::string( "walkaround" ) ) );
-    bool          diffPair = req.value( "diff_pair", false );
+    std::string   tempPNet, tempNNet;
+    bool          hasTempPair = extractTempDiffPair( req, tempPNet, tempNNet );
+    bool          diffPair = ( req.contains( "diff_pair" ) && req["diff_pair"].is_boolean() )
+                                     ? req["diff_pair"].get<bool>()
+                                     : hasTempPair;
     bool          forceFinish = req.value( "force_finish", true );
     bool          atomic = req.value( "atomic", true );
+
+    struct ScopedTempPairGuard
+    {
+        PNS_HEADLESS_IFACE* iface;
+        bool                active;
+        ~ScopedTempPairGuard()
+        {
+            if( active && iface )
+                iface->ClearTempDiffPair();
+        }
+    } tempPairGuard{ m_iface.get(), hasTempPair };
+    if( hasTempPair && m_iface )
+        m_iface->SetTempDiffPair( tempPNet, tempNNet );
 
     VECTOR2I startPos( nmFromMm( req["start"][0].get<double>() ),
                        nmFromMm( req["start"][1].get<double>() ) );
@@ -1842,6 +1996,21 @@ json PnsSession::cmdTuneLength( const json& req )
         throw std::runtime_error( "Unknown tune_length mode: " + modeStr
                                   + " (expected single | diff_pair | diff_pair_skew)" );
 
+    std::string tempPNet, tempNNet;
+    bool        hasTempPair = extractTempDiffPair( req, tempPNet, tempNNet );
+    struct ScopedTempPairGuard
+    {
+        PNS_HEADLESS_IFACE* iface;
+        bool                active;
+        ~ScopedTempPairGuard()
+        {
+            if( active && iface )
+                iface->ClearTempDiffPair();
+        }
+    } tempPairGuard{ m_iface.get(), hasTempPair };
+    if( hasTempPair && m_iface )
+        m_iface->SetTempDiffPair( tempPNet, tempNNet );
+
     if( m_router->RoutingInProgress() )
         m_router->StopRouting();
     m_interactiveRouting = false;
@@ -2016,8 +2185,19 @@ json PnsSession::cmdStartRoute( const json& req )
 
     PCB_LAYER_ID  startLayer = req.contains( "layer" ) ? parseLayer( *m_board, req["layer"] ) : F_Cu;
     PNS::PNS_MODE mode = parseRoutingMode( req.value( "mode", std::string( "shove" ) ) );
-    bool          diffPair = req.value( "diff_pair", false );
+    std::string   tempPNet, tempNNet;
+    bool          hasTempPair = extractTempDiffPair( req, tempPNet, tempNNet );
+    bool          diffPair = ( req.contains( "diff_pair" ) && req["diff_pair"].is_boolean() )
+                                     ? req["diff_pair"].get<bool>()
+                                     : hasTempPair;
     m_activeViaType = parseViaType( req.value( "via_type", std::string( "through" ) ) );
+    if( m_iface )
+    {
+        if( hasTempPair )
+            m_iface->SetTempDiffPair( tempPNet, tempNNet );
+        else
+            m_iface->ClearTempDiffPair();
+    }
 
     VECTOR2I        startPos{ 0, 0 };
     PNS::NET_HANDLE explicitNet = nullptr;
@@ -2104,6 +2284,8 @@ json PnsSession::cmdStartRoute( const json& req )
         std::string reason = m_router->FailureReason().ToStdString();
         m_router->StopRouting();
         m_interactiveRouting = false;
+        if( m_iface )
+            m_iface->ClearTempDiffPair();
         return json{
             { "ok", true },
             { "started", false },
@@ -2278,6 +2460,8 @@ json PnsSession::cmdRouteFinish( const json& req )
     m_router->CommitRouting();
     m_router->StopRouting();
     m_interactiveRouting = false;
+    if( m_iface )
+        m_iface->ClearTempDiffPair();
 
     m_board->BuildConnectivity();
     resyncWorld();
@@ -2297,6 +2481,8 @@ json PnsSession::cmdRouteCancel( const json& )
     if( m_router->RoutingInProgress() )
         m_router->StopRouting();
     m_interactiveRouting = false;
+    if( m_iface )
+        m_iface->ClearTempDiffPair();
     resyncWorld();
     return json{ { "ok", true }, { "cancelled", true } };
 }

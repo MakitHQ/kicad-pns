@@ -75,6 +75,8 @@ private:
     nlohmann::json cmdMeasureNet( const nlohmann::json& req );
     nlohmann::json cmdGetDesignRules( const nlohmann::json& req );
     nlohmann::json cmdSetDesignRules( const nlohmann::json& req );
+    nlohmann::json cmdSetDiffPairs( const nlohmann::json& req );
+    nlohmann::json cmdGetDiffPairs( const nlohmann::json& req );
 
     // Snapshots (supports numeric checkpoint_id and optional semantic name)
     nlohmann::json cmdCheckpoint( const nlohmann::json& req );
@@ -120,6 +122,7 @@ private:
     nlohmann::json cmdTriage( const nlohmann::json& req );
     nlohmann::json cmdInspect( const nlohmann::json& req );
     nlohmann::json cmdAutoRoute( const nlohmann::json& req );
+    nlohmann::json cmdRouteDiffPair( const nlohmann::json& req );
     nlohmann::json cmdEditLocal( const nlohmann::json& req );
     nlohmann::json cmdPolish( const nlohmann::json& req );
     nlohmann::json cmdFindViaSpots( const nlohmann::json& req );
@@ -132,6 +135,9 @@ private:
     void           resyncWorld();
     void           reinitDrcEngine( const std::string& rulesPath );
     void           applyRoutingSettings( const nlohmann::json& req );
+    void           applyDiffPairsFromJson( const nlohmann::json& arr, bool merge = false );
+    bool           extractTempDiffPair( const nlohmann::json& req, std::string& outPNet,
+                                        std::string& outNNet ) const;
     static VIATYPE parseViaType( const std::string& viaType );
     static int     parseDragModeValue( const std::string& dragMode );
     nlohmann::json serializeWipState() const;

@@ -8,7 +8,9 @@
 
 #include <pns_arc.h>
 #include <pns_item.h>
+#include <pns_node.h>
 #include <pns_segment.h>
+#include <pns_sizes_settings.h>
 #include <pns_solid.h>
 #include <pns_via.h>
 
@@ -21,6 +23,325 @@
 #include <padstack.h>
 #include <pcb_track.h>
 #include <project/net_settings.h>
+
+class PNS_HEADLESS_IFACE::RuleResolverProxy : public PNS::RULE_RESOLVER
+{
+public:
+    RuleResolverProxy( PNS::RULE_RESOLVER* aBase, PNS_HEADLESS_IFACE* aIface ) :
+            m_base( aBase ),
+            m_iface( aIface )
+    {
+    }
+
+    int Clearance( const PNS::ITEM* aA, const PNS::ITEM* aB,
+                   bool aUseClearanceEpsilon = true ) override
+    {
+        return m_base->Clearance( aA, aB, aUseClearanceEpsilon );
+    }
+
+    bool HasUserDefinedPhysicalConstraint() override
+    {
+        return m_base->HasUserDefinedPhysicalConstraint();
+    }
+
+    PNS::NET_HANDLE DpCoupledNet( PNS::NET_HANDLE aNet ) override
+    {
+        if( aNet && m_iface && m_iface->GetBoard() )
+        {
+            std::string netName = m_iface->GetNetName( aNet ).ToStdString();
+            std::string pNet, nNet;
+            int         pol = 0;
+            if( m_iface->ResolveExplicitDiffPair( netName, pNet, nNet, pol ) )
+            {
+                const std::string& partner = ( pol > 0 ) ? nNet : pNet;
+                return m_iface->GetBoard()->FindNet( wxString::FromUTF8( partner ) );
+            }
+        }
+        return m_base->DpCoupledNet( aNet );
+    }
+
+    int DpNetPolarity( PNS::NET_HANDLE aNet ) override
+    {
+        if( aNet && m_iface )
+        {
+            std::string netName = m_iface->GetNetName( aNet ).ToStdString();
+            std::string pNet, nNet;
+            int         pol = 0;
+            if( m_iface->ResolveExplicitDiffPair( netName, pNet, nNet, pol ) )
+                return pol;
+        }
+        return m_base->DpNetPolarity( aNet );
+    }
+
+    bool DpNetPair( const PNS::ITEM* aItem, PNS::NET_HANDLE& aNetP,
+                    PNS::NET_HANDLE& aNetN ) override
+    {
+        if( aItem && aItem->Net() && m_iface && m_iface->GetBoard() )
+        {
+            std::string netName = m_iface->GetNetName( aItem->Net() ).ToStdString();
+            std::string pNet, nNet;
+            int         pol = 0;
+            if( m_iface->ResolveExplicitDiffPair( netName, pNet, nNet, pol ) )
+            {
+                PNS::NET_HANDLE np = m_iface->GetBoard()->FindNet( wxString::FromUTF8( pNet ) );
+                PNS::NET_HANDLE nn = m_iface->GetBoard()->FindNet( wxString::FromUTF8( nNet ) );
+                if( np && nn )
+                {
+                    aNetP = np;
+                    aNetN = nn;
+                    return true;
+                }
+            }
+        }
+        return m_base->DpNetPair( aItem, aNetP, aNetN );
+    }
+
+    int NetCode( PNS::NET_HANDLE aNet ) override
+    {
+        return m_base->NetCode( aNet );
+    }
+
+    wxString NetName( PNS::NET_HANDLE aNet ) override
+    {
+        return m_base->NetName( aNet );
+    }
+
+    bool IsInNetTie( const PNS::ITEM* aA ) override
+    {
+        return m_base->IsInNetTie( aA );
+    }
+
+    bool IsNetTieExclusion( const PNS::ITEM* aItem, const VECTOR2I& aCollisionPos,
+                            const PNS::ITEM* aCollidingItem ) override
+    {
+        return m_base->IsNetTieExclusion( aItem, aCollisionPos, aCollidingItem );
+    }
+
+    bool IsDrilledHole( const PNS::ITEM* aItem ) override
+    {
+        return m_base->IsDrilledHole( aItem );
+    }
+
+    bool IsNonPlatedSlot( const PNS::ITEM* aItem ) override
+    {
+        return m_base->IsNonPlatedSlot( aItem );
+    }
+
+    bool IsKeepout( const PNS::ITEM* aObstacle, const PNS::ITEM* aItem, bool* aEnforce ) override
+    {
+        return m_base->IsKeepout( aObstacle, aItem, aEnforce );
+    }
+
+    bool QueryConstraint( PNS::CONSTRAINT_TYPE aType, const PNS::ITEM* aItemA,
+                          const PNS::ITEM* aItemB, int aLayer,
+                          PNS::CONSTRAINT* aConstraint ) override
+    {
+        return m_base->QueryConstraint( aType, aItemA, aItemB, aLayer, aConstraint );
+    }
+
+    void ClearCacheForItems( std::vector<const PNS::ITEM*>& aItems ) override
+    {
+        m_base->ClearCacheForItems( aItems );
+    }
+
+    void ClearCaches() override
+    {
+        m_base->ClearCaches();
+    }
+
+    void ClearTemporaryCaches() override
+    {
+        m_base->ClearTemporaryCaches();
+    }
+
+    int ClearanceEpsilon() const override
+    {
+        return m_base->ClearanceEpsilon();
+    }
+
+    const SHAPE_LINE_CHAIN& HullCache( const PNS::ITEM* aItem, int aClearance,
+                                       int aWalkaroundThickness, int aLayer ) override
+    {
+        return m_base->HullCache( aItem, aClearance, aWalkaroundThickness, aLayer );
+    }
+
+private:
+    PNS::RULE_RESOLVER* m_base;
+    PNS_HEADLESS_IFACE* m_iface;
+};
+
+PNS_HEADLESS_IFACE::PNS_HEADLESS_IFACE() = default;
+PNS_HEADLESS_IFACE::~PNS_HEADLESS_IFACE() = default;
+
+void PNS_HEADLESS_IFACE::SyncWorld( PNS::NODE* aWorld )
+{
+    PNS_KICAD_IFACE_BASE::SyncWorld( aWorld );
+    PNS::RULE_RESOLVER* baseResolver = PNS_KICAD_IFACE_BASE::GetRuleResolver();
+    if( baseResolver && aWorld )
+    {
+        m_wrappedRuleResolver = std::make_unique<RuleResolverProxy>( baseResolver, this );
+        aWorld->SetRuleResolver( m_wrappedRuleResolver.get() );
+    }
+}
+
+PNS::RULE_RESOLVER* PNS_HEADLESS_IFACE::GetRuleResolver()
+{
+    if( m_wrappedRuleResolver )
+        return m_wrappedRuleResolver.get();
+    return PNS_KICAD_IFACE_BASE::GetRuleResolver();
+}
+
+bool PNS_HEADLESS_IFACE::ImportSizes( PNS::SIZES_SETTINGS& aSizes, PNS::ITEM* aStartItem,
+                                      PNS::NET_HANDLE aNet, VECTOR2D aStartPosition )
+{
+    bool ok = PNS_KICAD_IFACE_BASE::ImportSizes( aSizes, aStartItem, aNet, aStartPosition );
+
+    if( !ok || !m_board || !aStartItem || !aStartItem->Net() )
+        return ok;
+
+    PNS::RULE_RESOLVER* resolver = GetRuleResolver();
+    if( !resolver )
+        return ok;
+
+    std::string netName = GetNetName( aStartItem->Net() ).ToStdString();
+    std::string pNet, nNet;
+    int         pol = 0;
+    if( !ResolveExplicitDiffPair( netName, pNet, nNet, pol ) )
+        return ok;
+
+    PNS::NET_HANDLE coupledNet = resolver->DpCoupledNet( aStartItem->Net() );
+    if( !coupledNet )
+        return ok;
+
+    const BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+    PNS::CONSTRAINT              constraint;
+
+    if( bds.UseNetClassDiffPair() )
+    {
+        PNS::SEGMENT dummyTrack;
+        dummyTrack.SetEnds( aStartItem->Anchor( 0 ), aStartItem->Anchor( 0 ) );
+        dummyTrack.SetLayer( m_startLayer );
+        dummyTrack.SetNet( static_cast<NETINFO_ITEM*>( aStartItem->Net() ) );
+
+        PNS::SEGMENT coupledTrack;
+        coupledTrack.SetEnds( aStartItem->Anchor( 0 ), aStartItem->Anchor( 0 ) );
+        coupledTrack.SetLayer( m_startLayer );
+        coupledTrack.SetNet( static_cast<NETINFO_ITEM*>( coupledNet ) );
+
+        if( resolver->QueryConstraint( PNS::CONSTRAINT_TYPE::CT_WIDTH, &dummyTrack,
+                                       &coupledTrack, m_startLayer, &constraint ) )
+        {
+            int w = std::max( bds.m_TrackMinWidth, constraint.m_Value.Opt() );
+            aSizes.SetDiffPairWidth( w );
+            aSizes.SetDiffPairWidthSource( constraint.m_RuleName );
+        }
+
+        if( resolver->QueryConstraint( PNS::CONSTRAINT_TYPE::CT_DIFF_PAIR_GAP, &dummyTrack,
+                                       &coupledTrack, m_startLayer, &constraint ) )
+        {
+            int g = std::max( bds.m_MinClearance, constraint.m_Value.Opt() );
+            aSizes.SetDiffPairGap( g );
+            aSizes.SetDiffPairViaGap( g );
+            aSizes.SetDiffPairGapSource( constraint.m_RuleName );
+        }
+    }
+
+    PNS::VIA dummyVia, coupledVia;
+    dummyVia.SetNet( aStartItem->Net() );
+    coupledVia.SetNet( coupledNet );
+
+    if( resolver->QueryConstraint( PNS::CONSTRAINT_TYPE::CT_HOLE_TO_HOLE, &dummyVia,
+                                   &coupledVia, UNDEFINED_LAYER, &constraint ) )
+    {
+        aSizes.SetDiffPairHoleToHole(
+                std::max( constraint.m_Value.Min(), aSizes.GetHoleToHole() ) );
+    }
+
+    return ok;
+}
+
+void PNS_HEADLESS_IFACE::SetExplicitDiffPairs( std::vector<std::pair<std::string, std::string>> aPairs )
+{
+    m_explicitDiffPairs.clear();
+    m_explicitDiffLookup.clear();
+
+    for( auto& [pNet, nNet] : aPairs )
+    {
+        if( pNet.empty() || nNet.empty() || pNet == nNet )
+            continue;
+        m_explicitDiffPairs.emplace_back( pNet, nNet );
+        m_explicitDiffLookup[pNet] = { nNet, +1 };
+        m_explicitDiffLookup[nNet] = { pNet, -1 };
+    }
+}
+
+void PNS_HEADLESS_IFACE::ClearExplicitDiffPairs()
+{
+    m_explicitDiffPairs.clear();
+    m_explicitDiffLookup.clear();
+}
+
+void PNS_HEADLESS_IFACE::SetTempDiffPair( const std::string& aPNet, const std::string& aNNet )
+{
+    if( aPNet.empty() || aNNet.empty() || aPNet == aNNet )
+    {
+        m_tempDiffPair.reset();
+        return;
+    }
+    m_tempDiffPair = std::make_pair( aPNet, aNNet );
+}
+
+void PNS_HEADLESS_IFACE::ClearTempDiffPair()
+{
+    m_tempDiffPair.reset();
+}
+
+bool PNS_HEADLESS_IFACE::ResolveExplicitDiffPair( const std::string& aNetName,
+                                                  std::string& aOutPNet,
+                                                  std::string& aOutNNet,
+                                                  int& aOutPolarity ) const
+{
+    if( aNetName.empty() )
+        return false;
+
+    if( m_tempDiffPair.has_value() )
+    {
+        if( aNetName == m_tempDiffPair->first )
+        {
+            aOutPNet = m_tempDiffPair->first;
+            aOutNNet = m_tempDiffPair->second;
+            aOutPolarity = +1;
+            return true;
+        }
+        if( aNetName == m_tempDiffPair->second )
+        {
+            aOutPNet = m_tempDiffPair->first;
+            aOutNNet = m_tempDiffPair->second;
+            aOutPolarity = -1;
+            return true;
+        }
+    }
+
+    auto it = m_explicitDiffLookup.find( aNetName );
+    if( it != m_explicitDiffLookup.end() )
+    {
+        if( it->second.second > 0 )
+        {
+            aOutPNet = aNetName;
+            aOutNNet = it->second.first;
+            aOutPolarity = +1;
+        }
+        else
+        {
+            aOutPNet = it->second.first;
+            aOutNNet = aNetName;
+            aOutPolarity = -1;
+        }
+        return true;
+    }
+
+    return false;
+}
 
 int PNS_HEADLESS_IFACE::GetNetCode( PNS::NET_HANDLE aNet ) const
 {

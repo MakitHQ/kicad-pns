@@ -53,6 +53,7 @@ struct ViaSpot
 struct PathfinderOptions
 {
     std::vector<PCB_LAYER_ID> preferLayers;   // empty = all enabled copper layers
+    int                       partnerNetCode = 0; // secondary self-net ignored for diff-pair routing
     int                       trackWidthNm = 0;
     int                       clearanceNm = 0;
     int                       viaDiaNm = 0;
@@ -92,4 +93,11 @@ public:
                                               const VECTOR2I& centerPos, int netCode,
                                               int viaDiaNm, int viaDrillNm,
                                               double maxRadiusMm = 4.0, int topK = 5 );
+
+    static std::vector<ViaSpot> findDiffPairViaSpots( BOARD& board, PNS::ROUTER& router,
+                                                      PNS_HEADLESS_IFACE& iface,
+                                                      const VECTOR2I& centerPos,
+                                                      int pNetCode, int nNetCode,
+                                                      int viaDiaNm, int viaDrillNm, int viaGapNm,
+                                                      double maxRadiusMm = 4.0, int topK = 5 );
 };
