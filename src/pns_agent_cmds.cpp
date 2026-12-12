@@ -34,6 +34,8 @@
 #include <drc/drc_rule.h>
 #include <eda_units.h>
 #include <footprint.h>
+#include <geometry/seg.h>
+#include <geometry/shape.h>
 #include <netclass.h>
 #include <netinfo.h>
 #include <pad.h>
@@ -1511,13 +1513,289 @@ json PnsSession::cmdTriage( const json& req )
             highViaNets.push_back( { { "net", nn }, { "vias", vc }, { "length_mm", round3( lm ) } } );
         }
 
+        // Soldering / DFM polish hints: oversized outer-layer track entries into narrow SMD pads
+        // and vias crowding non-thermal SMD pads (solder wicking / cold-joint / tombstoning risk).
+        struct OversizedPadEntry
+        {
+            double                   ratio = 0.0;
+            double                   overhangMm = 0.0;
+            std::string              padLabel;
+            std::string              ref;
+            std::string              pin;
+            std::string              net;
+            std::string              layer;
+            double                   padWidthMm = 0.0;
+            double                   trackWidthMm = 0.0;
+            VECTOR2I                 pos{ 0, 0 };
+            std::vector<std::string> handles;
+        };
+        struct ViaNearSmdPad
+        {
+            double      drillGapMm = 0.0;
+            double      copperGapMm = 0.0;
+            std::string padLabel;
+            std::string ref;
+            std::string pin;
+            std::string net;
+            std::string layer;
+            std::string viaHandle;
+            double      padWidthMm = 0.0;
+            double      viaDiameterMm = 0.0;
+            double      viaDrillMm = 0.0;
+            VECTOR2I    pos{ 0, 0 };
+        };
+
+        std::vector<PCB_TRACK*> outerTracks;
+        std::vector<PCB_VIA*>   allVias;
+        std::vector<ZONE*>      fullZones;
+        for( PCB_TRACK* tr : m_board->Tracks() )
+        {
+            if( tr->Type() == PCB_VIA_T )
+            {
+                allVias.push_back( static_cast<PCB_VIA*>( tr ) );
+            }
+            else if( tr->Type() == PCB_TRACE_T
+                     && ( tr->GetLayer() == F_Cu || tr->GetLayer() == B_Cu )
+                     && tr->GetNetCode() > 0 )
+            {
+                outerTracks.push_back( tr );
+            }
+        }
+        for( ZONE* z : m_board->Zones() )
+        {
+            if( z->GetIsRuleArea() || z->GetNetCode() <= 0 )
+                continue;
+            if( z->GetPadConnection() != ZONE_CONNECTION::FULL )
+                continue;
+            if( z->IsOnLayer( F_Cu ) || z->IsOnLayer( B_Cu ) )
+                fullZones.push_back( z );
+        }
+
+        std::vector<OversizedPadEntry> oversizedList;
+        std::vector<ViaNearSmdPad>     nearViaList;
+        const int                      nearViaSearchPadNm = nmFromMm( 0.25 );
+
+        for( FOOTPRINT* fp : m_board->Footprints() )
+        {
+            if( fp->IsDNP() )
+                continue;
+            std::string ref = fp->GetReference().ToStdString();
+            for( PAD* pad : fp->Pads() )
+            {
+                if( pad->GetAttribute() != PAD_ATTRIB::SMD )
+                    continue;
+                PCB_LAYER_ID padLayer = pad->IsOnLayer( F_Cu )
+                                                ? F_Cu
+                                                : ( pad->IsOnLayer( B_Cu ) ? B_Cu : UNDEFINED_LAYER );
+                if( padLayer == UNDEFINED_LAYER )
+                    continue;
+
+                std::shared_ptr<SHAPE> padShape;
+                double                 wMm = 0.0;
+                double                 hMm = 0.0;
+                if( pad->GetShape( padLayer ) == PAD_SHAPE::CUSTOM )
+                {
+                    padShape = pad->GetEffectiveShape( padLayer );
+                    BOX2I sb = padShape ? padShape->BBox() : pad->GetBoundingBox();
+                    wMm = mmFromNm( sb.GetWidth() );
+                    hMm = mmFromNm( sb.GetHeight() );
+                }
+                else
+                {
+                    VECTOR2I sz = pad->GetSize( padLayer );
+                    wMm = mmFromNm( sz.x );
+                    hMm = mmFromNm( sz.y );
+                }
+                double padMinMm = std::min( wMm, hMm );
+                if( padMinMm <= 0.0 )
+                    continue;
+                // Exclude exposed thermal pads (min dim >= 1.5 mm and area >= 4 mm^2).
+                if( padMinMm >= 1.5 && ( wMm * hMm ) >= 4.0 )
+                    continue;
+
+                int         padNc = pad->GetNetCode();
+                std::string padNet = pad->GetNetname().ToStdString();
+                if( !netFilter.empty() && padNet.find( netFilter ) == std::string::npos )
+                    continue;
+
+                std::string padNum = pad->GetNumber().ToStdString();
+                std::string padLabel = ref + "." + padNum;
+                std::string layerName = layerNameOf( *m_board, padLayer );
+                BOX2I       padBox = pad->GetBoundingBox();
+                VECTOR2I    padPos = pad->GetPosition();
+
+                // 1. Oversized outer-layer track entry on small/fine-pitch SMD pads (< 1.2 mm),
+                //    skipping pads already flooded solid by a same-net full-connect zone.
+                bool solidZoneCovered = false;
+                if( padNc > 0 && padMinMm < 1.2 )
+                {
+                    for( ZONE* z : fullZones )
+                    {
+                        if( z->GetNetCode() == padNc && z->IsOnLayer( padLayer )
+                            && z->HitTestFilledArea( padLayer, padPos ) )
+                        {
+                            solidZoneCovered = true;
+                            break;
+                        }
+                    }
+                }
+                if( padNc > 0 && padMinMm < 1.2 && !solidZoneCovered )
+                {
+                    double                   worstTwMm = 0.0;
+                    std::vector<std::string> hitHandles;
+                    for( PCB_TRACK* tr : outerTracks )
+                    {
+                        if( tr->GetNetCode() != padNc || tr->GetLayer() != padLayer )
+                            continue;
+                        double twMm = mmFromNm( tr->GetWidth() );
+                        if( twMm <= padMinMm * 1.15 || ( twMm - padMinMm ) < 0.08 )
+                            continue;
+                        int      halfW = tr->GetWidth() / 2;
+                        VECTOR2I s = tr->GetStart();
+                        VECTOR2I e = tr->GetEnd();
+                        if( std::max( s.x, e.x ) + halfW < padBox.GetLeft()
+                            || std::min( s.x, e.x ) - halfW > padBox.GetRight()
+                            || std::max( s.y, e.y ) + halfW < padBox.GetTop()
+                            || std::min( s.y, e.y ) - halfW > padBox.GetBottom() )
+                            continue;
+                        if( !padShape )
+                            padShape = pad->GetEffectiveShape( padLayer );
+                        if( !padShape )
+                            continue;
+                        if( padShape->Collide( SEG( s, e ), halfW ) )
+                        {
+                            if( twMm > worstTwMm )
+                                worstTwMm = twMm;
+                            std::string h = m_handles.handleForItem( tr );
+                            if( !h.empty() && hitHandles.size() < 4 )
+                                hitHandles.push_back( h );
+                        }
+                    }
+                    if( worstTwMm > 0.0 )
+                    {
+                        oversizedList.push_back( OversizedPadEntry{
+                            worstTwMm / padMinMm,
+                            worstTwMm - padMinMm,
+                            padLabel,
+                            ref,
+                            padNum,
+                            padNet,
+                            layerName,
+                            padMinMm,
+                            worstTwMm,
+                            pad->GetPosition(),
+                            std::move( hitHandles )
+                        } );
+                    }
+                }
+
+                // 2. Non-thermal SMD pad crowded by a nearby via (copper touching or drill < 0.15 mm).
+                for( PCB_VIA* via : allVias )
+                {
+                    if( !via->IsOnLayer( padLayer ) )
+                        continue;
+                    VECTOR2I vPos = via->GetPosition();
+                    int      vDia = via->GetWidth( padLayer );
+                    int      vDrill = via->GetDrillValue();
+                    int      vOuterR = vDia / 2;
+                    int      vDrillR = vDrill / 2;
+                    if( vPos.x + vOuterR + nearViaSearchPadNm < padBox.GetLeft()
+                        || vPos.x - vOuterR - nearViaSearchPadNm > padBox.GetRight()
+                        || vPos.y + vOuterR + nearViaSearchPadNm < padBox.GetTop()
+                        || vPos.y - vOuterR - nearViaSearchPadNm > padBox.GetBottom() )
+                        continue;
+                    if( !padShape )
+                        padShape = pad->GetEffectiveShape( padLayer );
+                    if( !padShape )
+                        continue;
+                    int    centerDistNm = padShape->Distance( vPos );
+                    double drillGapMm = mmFromNm( centerDistNm - vDrillR );
+                    double copperGapMm = mmFromNm( centerDistNm - vOuterR );
+                    // Ignore true via-in-pad (drill <= 0) since DRC/audit already flags that as an error.
+                    if( drillGapMm <= 0.005 )
+                        continue;
+                    if( copperGapMm < 0.0 || drillGapMm < 0.15 )
+                    {
+                        nearViaList.push_back( ViaNearSmdPad{
+                            drillGapMm,
+                            copperGapMm,
+                            padLabel,
+                            ref,
+                            padNum,
+                            padNet.empty() ? via->GetNetname().ToStdString() : padNet,
+                            layerName,
+                            m_handles.handleForItem( via ),
+                            padMinMm,
+                            mmFromNm( vDia ),
+                            mmFromNm( vDrill ),
+                            vPos
+                        } );
+                    }
+                }
+            }
+        }
+
+        std::sort( oversizedList.begin(), oversizedList.end(),
+                   []( const OversizedPadEntry& a, const OversizedPadEntry& b ) {
+                       if( a.ratio != b.ratio )
+                           return a.ratio > b.ratio;
+                       return a.overhangMm > b.overhangMm;
+                   } );
+        json oversizedEntries = json::array();
+        for( size_t i = 0; i < std::min<size_t>( oversizedList.size(), 15 ); ++i )
+        {
+            const auto& e = oversizedList[i];
+            oversizedEntries.push_back( {
+                { "pad", e.padLabel },
+                { "ref", e.ref },
+                { "pin", e.pin },
+                { "net", e.net },
+                { "layer", e.layer },
+                { "pad_width_mm", round3( e.padWidthMm ) },
+                { "track_width_mm", round3( e.trackWidthMm ) },
+                { "overhang_mm", round3( e.overhangMm ) },
+                { "handles", e.handles },
+                { "pos_mm", { round3( mmFromNm( e.pos.x ) ), round3( mmFromNm( e.pos.y ) ) } }
+            } );
+        }
+
+        std::sort( nearViaList.begin(), nearViaList.end(),
+                   []( const ViaNearSmdPad& a, const ViaNearSmdPad& b ) {
+                       if( a.copperGapMm != b.copperGapMm )
+                           return a.copperGapMm < b.copperGapMm;
+                       return a.drillGapMm < b.drillGapMm;
+                   } );
+        json viaNearSmdEntries = json::array();
+        for( size_t i = 0; i < std::min<size_t>( nearViaList.size(), 15 ); ++i )
+        {
+            const auto& e = nearViaList[i];
+            viaNearSmdEntries.push_back( {
+                { "pad", e.padLabel },
+                { "ref", e.ref },
+                { "pin", e.pin },
+                { "net", e.net },
+                { "layer", e.layer },
+                { "via_handle", e.viaHandle },
+                { "pad_width_mm", round3( e.padWidthMm ) },
+                { "drill_gap_mm", round3( e.drillGapMm ) },
+                { "copper_gap_mm", round3( e.copperGapMm ) },
+                { "via_diameter_mm", round3( e.viaDiameterMm ) },
+                { "via_drill_mm", round3( e.viaDrillMm ) },
+                { "pos_mm", { round3( mmFromNm( e.pos.x ) ), round3( mmFromNm( e.pos.y ) ) } }
+            } );
+        }
+
         result["polish_hints"] = {
             { "unfilled_zones", unfilledZones },
             { "zones_need_refill", m_zonesStale },
             { "skewed_diff_pairs", skewedPairs },
             { "skewed_diff_pairs_total", static_cast<int>( skewedList.size() ) },
             { "high_via_nets", highViaNets },
-            { "high_via_nets_total", static_cast<int>( highViaList.size() ) }
+            { "high_via_nets_total", static_cast<int>( highViaList.size() ) },
+            { "oversized_pad_entries", oversizedEntries },
+            { "oversized_pad_entries_total", static_cast<int>( oversizedList.size() ) },
+            { "via_near_smd_pad", viaNearSmdEntries },
+            { "via_near_smd_pad_total", static_cast<int>( nearViaList.size() ) }
         };
     }
 
